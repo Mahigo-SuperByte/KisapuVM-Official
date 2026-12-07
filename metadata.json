@@ -1,0 +1,6 @@
+{
+  "name": "Kisapu VM — MosambiOS & Segmential Clementios",
+  "description": "Custom digital x86 VM emulator featuring the Kisapu CPU, Segmential Clementios BIOS with GNU Unifont, SClemel WebAssembly kernel, M-Disk storage, MosambiOS Linux desktop, Pomelonia app store, Citrish shell, Hexitra/Citral hex snapshots, and Manduck cloud export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
