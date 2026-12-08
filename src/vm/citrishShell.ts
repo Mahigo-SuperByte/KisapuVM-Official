@@ -98,7 +98,7 @@ export async function executeCitrishCommand(
         '  User & Files:    whoami, id, ls, cd, pwd, cat, touch, mkdir, rm, echo ... > file, df',
         '  Hardware/WASM:   lscpu, free, ps, dmesg, uname, wasm <alloc|tick|ipc>, asm <file.kasm>',
         '  Audio (YuzAUD):  yuzaud <status|beep|chime|play <hz>>',
-        '  Web & Apps:      mandarin [url], browser [url], pomelonia <list|install|run> [id], run <app>',
+        '  Web & Apps:      mandarin [url], browser [url], cef [url], pomelonia <list|install|run> [id], run <app>',
         '  Cloud & Hex:     hexitra save <name>, citral save <name>, bios, clear',
       ].join('\n');
       break;
@@ -113,10 +113,11 @@ export async function executeCitrishCommand(
 
     case 'mandarin':
     case 'browser':
-    case 'chromium': {
+    case 'chromium':
+    case 'cef': {
       const targetUrl = args[0] ?? 'portal://home';
       ctx.onLaunchApp?.(`browser:${targetUrl}`);
-      out = `Launching Mandarin Browser (Chromium Puppeteer) -> ${targetUrl}`;
+      out = `Launching Mandarin Browser (Chromium Embedded Framework CEF) -> ${targetUrl}`;
       break;
     }
 

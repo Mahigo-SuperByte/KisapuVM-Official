@@ -1,4 +1,4 @@
-// Shared Portal & HTML5/WebGL/WebAudio Games for both Express Puppeteer and EdgeOne Static WebView fallback
+// Shared Portal & HTML5/WebGL/WebAudio Games for Chromium Embedded Framework (CEF) Native and Embedded Runtimes
 
 export const PORTAL_HOME_HTML = `<!doctype html>
 <html lang="en">
@@ -167,6 +167,17 @@ export const PORTAL_HOME_HTML = `<!doctype html>
     </div>
   </div>
 
+  <div class="card" style="margin-bottom:24px;">
+    <h2>File Import &amp; Upload (M-Disk &amp; System File Manager)</h2>
+    <p>Clicking Import triggers Chromium Embedded Framework (CEF) file chooser interception so you can pick from M-Disk File Manager or System File Manager.</p>
+    <div class="bench-row">
+      <input type="file" id="portal-file-input" multiple style="display:none" />
+      <button class="btn" id="portal-import-btn" onclick="triggerPortalFileImport(false)">Import File (M-Disk / System)</button>
+      <button class="btn secondary" id="portal-import-mdisk-btn" onclick="triggerPortalFileImport(true)">Pick from M-Disk</button>
+      <span class="stat" id="import-out">Ready</span>
+    </div>
+  </div>
+
   <div class="card">
     <h2>Live WebGL &amp; Hardware Acceleration Surface</h2>
     <p id="gl-info">Detecting WebGL renderer...</p>
@@ -181,7 +192,7 @@ export const PORTAL_HOME_HTML = `<!doctype html>
     </div>
     <div class="feed-item">
       <h3>02. Graphics &amp; Hardware Acceleration Pipeline</h3>
-      <p>Supports WebGL2, accelerated 2D canvas, and GPU rasterization pipelines in both local Puppeteer mode and static EdgeOne Pages webview mode.</p>
+      <p>Supports WebGL2, accelerated 2D canvas, and GPU rasterization pipelines in both local Chromium Embedded Framework (CEF) mode and static EdgeOne Pages webview mode.</p>
     </div>
     <div class="feed-item">
       <h3>03. Fast 4G Network Throttling</h3>
@@ -389,6 +400,60 @@ export const PORTAL_HOME_HTML = `<!doctype html>
         { timeout: 3000 }
       );
     }
+
+    function triggerPortalFileImport(preferMDisk) {
+      var out = document.getElementById('import-out');
+      if (isEmbeddedSrcDoc() && preferMDisk) {
+        if (out) out.textContent = 'Opening M-Disk File Manager...';
+        window.parent.postMessage({ type: 'mandarin-request-mdisk-import', multiple: true, accept: '*/*' }, '*');
+        return;
+      }
+      var input = document.getElementById('portal-file-input');
+      if (!input) return;
+      input.value = '';
+      if (out) out.textContent = 'Waiting for file import...';
+      input.click();
+    }
+
+    (function initPortalFileInput() {
+      var input = document.getElementById('portal-file-input');
+      if (!input) return;
+      input.addEventListener('change', function() {
+        var out = document.getElementById('import-out');
+        var files = input.files;
+        if (!files || files.length === 0) {
+          if (out) out.textContent = 'No file selected';
+          return;
+        }
+        var first = files[0];
+        var reader = new FileReader();
+        reader.onload = function() {
+          var txt = typeof reader.result === 'string' ? reader.result.replace(/\\s+/g, ' ').trim().slice(0, 48) : '';
+          if (out) {
+            out.textContent = 'Imported ' + files.length + ' file(s): ' + first.name + ' (' + first.size + ' B)' + (txt ? ' · "' + txt + '"' : '');
+          }
+        };
+        reader.onerror = function() {
+          if (out) out.textContent = 'Imported ' + files.length + ' file(s): ' + first.name + ' (' + first.size + ' B)';
+        };
+        try {
+          reader.readAsText(first);
+        } catch {
+          if (out) out.textContent = 'Imported ' + files.length + ' file(s): ' + first.name + ' (' + first.size + ' B)';
+        }
+      });
+
+      window.addEventListener('message', function(evt) {
+        if (evt.data && evt.data.type === 'mandarin-mdisk-file-selected' && Array.isArray(evt.data.files)) {
+          var out = document.getElementById('import-out');
+          var first = evt.data.files[0];
+          if (out && first) {
+            var preview = (first.previewText || '').replace(/\\s+/g, ' ').trim().slice(0, 48);
+            out.textContent = 'Imported ' + evt.data.files.length + ' file(s): ' + first.name + ' (' + (first.byteSize || 0) + ' B)' + (preview ? ' · "' + preview + '"' : '');
+          }
+        }
+      });
+    })();
 
     async function runSpeedBench() {
       const out = document.getElementById('bench-out');

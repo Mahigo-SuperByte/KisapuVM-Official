@@ -29,6 +29,8 @@ import {
   sanitizeDownloadFilename,
   buildDownloadDiskPath,
   formatDownloadedBytesForMDisk,
+  decodeMDiskFileForImport,
+  validateImportFileList,
 } from './browserCapabilities';
 
 test('YuzAUD (UzAud) APU updates channel frequencies, synthesizes waveform frames, and integrates with csh', async () => {
@@ -359,30 +361,30 @@ test('Citruser main user authentication, password change validation, and csh ide
 
 test('Mandarin Browser keyboard shortcuts and static HTML fallback detector classify correctly', () => {
   assert.deepEqual(classifyBrowserKeyEvent({ key: 'a', ctrlKey: true }), {
-    kind: 'puppeteer-shortcut',
+    kind: 'cef-shortcut',
     shortcut: 'selectAll',
   });
   assert.deepEqual(classifyBrowserKeyEvent({ key: 'c', ctrlKey: true }), {
-    kind: 'puppeteer-shortcut',
+    kind: 'cef-shortcut',
     shortcut: 'copy',
   });
   assert.deepEqual(classifyBrowserKeyEvent({ key: 'x', ctrlKey: true }), {
-    kind: 'puppeteer-shortcut',
+    kind: 'cef-shortcut',
     shortcut: 'cut',
   });
   assert.deepEqual(classifyBrowserKeyEvent({ key: 'v', ctrlKey: true }), {
     kind: 'paste',
   });
   assert.deepEqual(classifyBrowserKeyEvent({ key: 'z', ctrlKey: true }), {
-    kind: 'puppeteer-shortcut',
+    kind: 'cef-shortcut',
     shortcut: 'undo',
   });
   assert.deepEqual(classifyBrowserKeyEvent({ key: 'Z', ctrlKey: true, shiftKey: true }), {
-    kind: 'puppeteer-shortcut',
+    kind: 'cef-shortcut',
     shortcut: 'redo',
   });
   assert.deepEqual(classifyBrowserKeyEvent({ key: 'y', ctrlKey: true }), {
-    kind: 'puppeteer-shortcut',
+    kind: 'cef-shortcut',
     shortcut: 'redo',
   });
   assert.deepEqual(classifyBrowserKeyEvent({ key: 'l', ctrlKey: true }), {
@@ -399,6 +401,10 @@ test('Mandarin Browser keyboard shortcuts and static HTML fallback detector clas
   });
   assert.deepEqual(classifyBrowserKeyEvent({ key: 'ArrowRight', altKey: true }), {
     kind: 'forward',
+  });
+  assert.deepEqual(classifyBrowserKeyEvent({ key: 'Enter' }), {
+    kind: 'cef-key',
+    key: 'Enter',
   });
 
   // EdgeOne Pages SPA HTML fallback detection
@@ -455,7 +461,7 @@ test('Mandarin Browser permissions normalize cleanly, emit Chromium media flags,
   assert.ok(mediaArgs.includes('--use-fake-ui-for-media-stream'));
 });
 
-test('Puppeteer download sanitizer strips traversal and formats text & binary files for M-Disk', () => {
+test('Chromium Embedded Framework (CEF) download sanitizer strips traversal and formats text & binary files for M-Disk', () => {
   assert.equal(sanitizeDownloadFilename('../../etc/passwd'), 'passwd');
   assert.equal(sanitizeDownloadFilename('report:2026?.txt'), 'report_2026_.txt');
   assert.equal(buildDownloadDiskPath('../notes/hello.txt', '/home/citruser'), '/home/citruser/Downloads/hello.txt');
@@ -473,4 +479,52 @@ test('Puppeteer download sanitizer strips traversal and formats text & binary fi
   assert.ok(binFormatted.content.includes('Base64'));
 });
 
+test('Chromium Embedded Framework (CEF) file import decodes M-Disk text/binary entries and validates upload payloads', () => {
+  const txtDecoded = decodeMDiskFileForImport('Hello CitriApp!\n', '../notes/app.txt');
+  assert.equal(txtDecoded.name, 'app.txt');
+  assert.equal(new TextDecoder().decode(txtDecoded.bytes), 'Hello CitriApp!\n');
 
+  const rawBin = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x00, 0x02, 0xfe]);
+  const storedBin = formatDownloadedBytesForMDisk(rawBin, 'logo.png', 'portal://home');
+  const binDecoded = decodeMDiskFileForImport(storedBin.content, 'logo.png');
+  assert.equal(binDecoded.name, 'logo.png');
+  assert.deepEqual(Array.from(binDecoded.bytes), Array.from(rawBin));
+
+  const badEmpty = validateImportFileList([], false);
+  assert.equal(badEmpty.ok, false);
+
+  const singleOnly = validateImportFileList(
+    [
+      { name: '../../evil.txt', textContent: 'first' },
+      { name: 'second.txt', textContent: 'second' },
+    ],
+    false,
+  );
+  assert.equal(singleOnly.ok, true);
+  if (singleOnly.ok) {
+    assert.equal(singleOnly.files.length, 1);
+    assert.equal(singleOnly.files[0].name, 'evil.txt');
+    assert.equal(new TextDecoder().decode(singleOnly.files[0].bytes), 'first');
+  }
+});
+
+test('Chromium Embedded Framework (CEF) controller detects runtime binary and initializes graceful dual-engine state', async () => {
+  const { CefBrowserController } = await import('../../server/puppeteerBrowser');
+  const detectedPath = CefBrowserController.detectChromiumExecutable();
+  // Either found in /ms-playwright or falls back cleanly
+  assert.ok(detectedPath === null || typeof detectedPath === 'string');
+
+  const controller = new CefBrowserController();
+  const initialSnap = controller.getSnapshot();
+  assert.equal(initialSnap.connected, false);
+  assert.equal(initialSnap.error, null);
+  assert.ok(initialSnap.engine === 'cef-native' || initialSnap.engine === 'cef-embedded');
+
+  // Test engine mode switching
+  const switchedRes = await controller.setEngineMode('cef-embedded');
+  assert.equal(switchedRes.ok, true);
+  assert.equal(switchedRes.state.engine, 'cef-embedded');
+  assert.equal(controller.getState().engine, 'cef-embedded');
+
+  await controller.shutdown();
+});

@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: kisapu-vm-mosambios
+    runtime: docker
+    plan: starter
+    region: singapore
+    healthCheckPath: /api/health
+    autoDeploy: true
+    disk:
+      name: manduck-vault
+      mountPath: /var/data
+      sizeGB: 1

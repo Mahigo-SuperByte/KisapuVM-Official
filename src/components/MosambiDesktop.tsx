@@ -1075,7 +1075,10 @@ export const MosambiDesktop: React.FC<MosambiDesktopProps> = ({
               {win.appType === 'browser' && (
                 <ChromiumBrowserApp
                   apu={apu}
+                  mdisk={mdisk}
+                  diskVersion={diskVersion}
                   initialUrl={win.browserUrl}
+                  onRefreshDisk={onRefreshDisk}
                   onSaveDownload={handleSaveBrowserDownload}
                   onOpenDownloadsFolder={handleOpenDownloadsFolder}
                 />

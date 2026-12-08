@@ -14,6 +14,7 @@ import type { BrowserNetworkProfileId } from './src/vm/browserConfig';
 import {
   sanitizeBrowserPermissions,
   type BrowserDownloadRecord,
+  type BrowserFileChooserRequest,
   type BrowserPermissionsMap,
 } from './src/vm/browserCapabilities';
 
@@ -23,7 +24,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = path.resolve(__dirname, 'data');
+const DATA_DIR = path.resolve(process.env.MANDUCK_DATA_DIR || path.resolve(__dirname, 'data'));
+fs.mkdirSync(DATA_DIR, { recursive: true });
 const VAULT_FILE = path.join(DATA_DIR, 'manduck-vault.json');
 
 export interface ManduckSnapshotRecord {
@@ -48,8 +50,13 @@ function ensureVaultFile(): ManduckSnapshotRecord[] {
     fs.mkdirSync(DATA_DIR, { recursive: true });
   }
   if (!fs.existsSync(VAULT_FILE)) {
-    fs.writeFileSync(VAULT_FILE, JSON.stringify([], null, 2), 'utf8');
-    return [];
+    const bundledVault = path.resolve(__dirname, 'data', 'manduck-vault.json');
+    if (path.resolve(bundledVault) !== path.resolve(VAULT_FILE) && fs.existsSync(bundledVault)) {
+      fs.copyFileSync(bundledVault, VAULT_FILE);
+    } else {
+      fs.writeFileSync(VAULT_FILE, JSON.stringify([], null, 2), 'utf8');
+      return [];
+    }
   }
   try {
     const raw = fs.readFileSync(VAULT_FILE, 'utf8');
@@ -114,14 +121,47 @@ async function startServer() {
     res.send(content);
   });
 
-  // Real Chromium Puppeteer Browser endpoints
+  // Chromium Embedded Framework (CEF) Browser endpoints
   app.get('/api/browser/state', async (_req, res) => {
     await browserController.ensureStarted();
     res.json(browserController.getState());
   });
 
+  app.post('/api/browser/engine', async (req, res) => {
+    const mode = req.body?.engine;
+    if (mode !== 'cef-native' && mode !== 'cef-embedded') {
+      res.status(400).json({ error: 'Invalid engine mode. Use cef-native or cef-embedded.' });
+      return;
+    }
+    const result = await browserController.setEngineMode(mode);
+    res.json(result);
+  });
+
   app.get('/api/browser/downloads', (_req, res) => {
     res.json({ downloads: browserController.getDownloads() });
+  });
+
+  app.get('/api/browser/file-chooser', (_req, res) => {
+    res.json({ fileChooser: browserController.getPendingFileChooser() });
+  });
+
+  app.post('/api/browser/file-import', async (req, res) => {
+    const body = req.body ?? {};
+    const requestId = typeof body.requestId === 'string' ? body.requestId : '';
+    const action = body.action === 'cancel' ? 'cancel' : 'accept';
+
+    if (action === 'cancel') {
+      await browserController.resolveFileChooserCancel(requestId);
+      res.json({ ok: true, cancelled: true });
+      return;
+    }
+
+    const result = await browserController.resolveFileChooserAccept(requestId, body.files);
+    if (!result.ok) {
+      res.status(400).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, filenames: result.filenames });
   });
 
   app.get('/api/browser/stream', async (req, res) => {
@@ -140,12 +180,18 @@ async function startServer() {
     const onDownload = (dl: BrowserDownloadRecord) => sendEvent('download', dl);
     const onPermissionPrompt = (prompt: BrowserPermissionPromptEvent) =>
       sendEvent('permission-prompt', prompt);
+    const onFileChooser = (reqInfo: BrowserFileChooserRequest) =>
+      sendEvent('file-chooser', reqInfo);
+    const onFileChooserResolved = (info: { id: string; accepted: boolean; filenames: string[] }) =>
+      sendEvent('file-chooser-resolved', info);
 
     browserController.on('frame', onFrame);
     browserController.on('state', onState);
     browserController.on('audio', onAudio);
     browserController.on('download', onDownload);
     browserController.on('permission-prompt', onPermissionPrompt);
+    browserController.on('file-chooser', onFileChooser);
+    browserController.on('file-chooser-resolved', onFileChooserResolved);
 
     const keepAlive = setInterval(() => {
       res.write(': keepalive\n\n');
@@ -158,6 +204,8 @@ async function startServer() {
       browserController.off('audio', onAudio);
       browserController.off('download', onDownload);
       browserController.off('permission-prompt', onPermissionPrompt);
+      browserController.off('file-chooser', onFileChooser);
+      browserController.off('file-chooser-resolved', onFileChooserResolved);
     });
 
     await browserController.ensureStarted();
@@ -165,6 +213,10 @@ async function startServer() {
     const latest = browserController.getLatestFrame();
     if (latest) {
       sendEvent('frame', { data: latest });
+    }
+    const pendingChooser = browserController.getPendingFileChooser();
+    if (pendingChooser) {
+      sendEvent('file-chooser', pendingChooser);
     }
   });
 

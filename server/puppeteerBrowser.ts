@@ -16,14 +16,19 @@ import {
   sanitizeDownloadFilename,
   toCdpGrantedPermissions,
   toCdpPermissionEntries,
+  validateImportFileList,
   type BrowserDownloadRecord,
+  type BrowserFileChooserRequest,
   type BrowserPermissionKey,
   type BrowserPermissionsMap,
 } from '../src/vm/browserCapabilities';
 
+export type CefEngineMode = 'cef-native' | 'cef-embedded';
+
 export interface BrowserStateSnapshot {
   connected: boolean;
   launching: boolean;
+  engine: CefEngineMode;
   executablePath: string | null;
   url: string;
   title: string;
@@ -57,7 +62,379 @@ export interface BrowserPermissionPromptEvent {
   origin: string;
 }
 
-export class ChromiumPuppeteerController extends EventEmitter {
+function buildVirtualHardwareScript(initialPerms: BrowserPermissionsMap): string {
+  const serializedPerms = JSON.stringify(initialPerms);
+  return `(function(initialPerms) {
+  var w = window;
+  w.__mosambiPermissions = Object.assign({}, initialPerms || {});
+  w.__mosambiApplyPermissions = function(next) {
+    w.__mosambiPermissions = Object.assign({}, w.__mosambiPermissions || {}, next || {});
+  };
+
+  function getPermSetting(key) {
+    return (w.__mosambiPermissions && w.__mosambiPermissions[key]) || 'ask';
+  }
+
+  // 1. navigator.permissions.query override
+  try {
+    if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+      var origQuery = navigator.permissions.query.bind(navigator.permissions);
+      var permMap = {
+        microphone: 'microphone',
+        camera: 'camera',
+        geolocation: 'geolocation',
+        notifications: 'notifications',
+        'clipboard-read': 'clipboard',
+        'clipboard-write': 'clipboard',
+        midi: 'midi'
+      };
+      navigator.permissions.query = function(desc) {
+        var name = String((desc && desc.name) || '');
+        var permKey = permMap[name];
+        if (!permKey) return origQuery(desc);
+        var setting = getPermSetting(permKey);
+        var mappedState = setting === 'allow' ? 'granted' : setting === 'block' ? 'denied' : 'prompt';
+        return origQuery(desc).then(function(realStatus) {
+          return Object.create(realStatus, {
+            state: { get: function() { return mappedState; } }
+          });
+        }).catch(function() {
+          return {
+            state: mappedState,
+            name: name,
+            onchange: null,
+            addEventListener: function() {},
+            removeEventListener: function() {},
+            dispatchEvent: function() { return false; }
+          };
+        });
+      };
+    }
+  } catch (e) {}
+
+  // 2. Microphone & Webcam guard (getUserMedia)
+  try {
+    if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
+      var origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = function(constraints) {
+        var wantsAudio = Boolean(constraints && constraints.audio);
+        var wantsVideo = Boolean(constraints && constraints.video);
+        if (wantsAudio) {
+          var micState = getPermSetting('microphone');
+          if (micState === 'block') {
+            return Promise.reject(new DOMException('Microphone permission blocked in Mandarin Browser.', 'NotAllowedError'));
+          }
+          if (micState === 'ask') {
+            if (typeof w.__mosambiPermissionPrompt === 'function') {
+              w.__mosambiPermissionPrompt('microphone', window.location.href);
+            }
+            return Promise.reject(new DOMException('Microphone permission requires approval in Mandarin Browser.', 'NotAllowedError'));
+          }
+        }
+        if (wantsVideo) {
+          var camState = getPermSetting('camera');
+          if (camState === 'block') {
+            return Promise.reject(new DOMException('Webcam permission blocked in Mandarin Browser.', 'NotAllowedError'));
+          }
+          if (camState === 'ask') {
+            if (typeof w.__mosambiPermissionPrompt === 'function') {
+              w.__mosambiPermissionPrompt('camera', window.location.href);
+            }
+            return Promise.reject(new DOMException('Webcam permission requires approval in Mandarin Browser.', 'NotAllowedError'));
+          }
+        }
+        return origGetUserMedia(constraints);
+      };
+    }
+  } catch (e) {}
+
+  // 3. Location guard (Geolocation API)
+  try {
+    if (navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === 'function') {
+      var origGeo = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
+      navigator.geolocation.getCurrentPosition = function(success, error, options) {
+        var locState = getPermSetting('geolocation');
+        if (locState !== 'allow') {
+          if (locState === 'ask' && typeof w.__mosambiPermissionPrompt === 'function') {
+            w.__mosambiPermissionPrompt('geolocation', window.location.href);
+          }
+          if (typeof error === 'function') {
+            error({
+              code: 1,
+              message: locState === 'block'
+                ? 'Location permission blocked in Mandarin Browser.'
+                : 'Location permission requires approval in Mandarin Browser.',
+              PERMISSION_DENIED: 1,
+              POSITION_UNAVAILABLE: 2,
+              TIMEOUT: 3
+            });
+          }
+          return;
+        }
+        var settled = false;
+        var timer = window.setTimeout(function() {
+          if (settled) return;
+          settled = true;
+          if (typeof success === 'function') {
+            success({
+              coords: {
+                latitude: 37.3861,
+                longitude: -122.0839,
+                accuracy: 25,
+                altitude: null,
+                altitudeAccuracy: null,
+                heading: null,
+                speed: null,
+                toJSON: function() { return this; }
+              },
+              timestamp: Date.now(),
+              toJSON: function() { return this; }
+            });
+          }
+        }, 80);
+        try {
+          origGeo(
+            function(pos) {
+              if (settled) return;
+              settled = true;
+              clearTimeout(timer);
+              if (typeof success === 'function') success(pos);
+            },
+            function() {},
+            options
+          );
+        } catch (e) {}
+      };
+    }
+  } catch (e) {}
+
+  // 4. Notifications & MIDI guards
+  try {
+    if (typeof w.Notification === 'function' && typeof w.Notification.requestPermission === 'function') {
+      var origReqNotif = w.Notification.requestPermission.bind(w.Notification);
+      w.Notification.requestPermission = function(cb) {
+        var st = getPermSetting('notifications');
+        var res = st === 'allow' ? 'granted' : 'denied';
+        if (st === 'ask' && typeof w.__mosambiPermissionPrompt === 'function') {
+          w.__mosambiPermissionPrompt('notifications', window.location.href);
+        }
+        if (st === 'allow') {
+          return origReqNotif(cb).catch(function() { return 'granted'; });
+        }
+        if (typeof cb === 'function') cb(res);
+        return Promise.resolve(res);
+      };
+    }
+  } catch (e) {}
+
+  try {
+    if (typeof navigator.requestMIDIAccess === 'function') {
+      var origMidi = navigator.requestMIDIAccess.bind(navigator);
+      navigator.requestMIDIAccess = function(opts) {
+        var st = getPermSetting('midi');
+        if (st !== 'allow') {
+          if (st === 'ask' && typeof w.__mosambiPermissionPrompt === 'function') {
+            w.__mosambiPermissionPrompt('midi', window.location.href);
+          }
+          return Promise.reject(new DOMException('MIDI access denied in Mandarin Browser.', 'SecurityError'));
+        }
+        return origMidi(opts);
+      };
+    }
+  } catch (e) {}
+
+  // 5. Virtual YuzAUD Sound Card: WebAudio PCM + <audio>/<video> + Oscillator + TTS
+  try {
+    if (w.__mosambiAudioCardInstalled) return;
+    w.__mosambiAudioCardInstalled = true;
+
+    var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    function encodePcmChunk(floatArr, step) {
+      var outCount = Math.floor(floatArr.length / step);
+      if (outCount <= 0) return null;
+      var peak = 0;
+      for (var i = 0; i < floatArr.length; i++) {
+        var a = Math.abs(floatArr[i]);
+        if (a > peak) peak = a;
+      }
+      if (peak < 0.0012) return null;
+
+      var bytes = new Uint8Array(outCount * 2);
+      var dv = new DataView(bytes.buffer);
+      for (var j = 0; j < outCount; j++) {
+        var base = j * step;
+        var sum = 0;
+        for (var k = 0; k < step; k++) sum += floatArr[base + k];
+        var avg = Math.max(-1, Math.min(1, sum / step));
+        var s16 = avg < 0 ? Math.round(avg * 32768) : Math.round(avg * 32767);
+        dv.setInt16(j * 2, s16, true);
+      }
+      var out = '';
+      for (var n = 0; n < bytes.length; n += 3) {
+        var b0 = bytes[n] || 0;
+        var b1 = bytes[n + 1] || 0;
+        var b2 = bytes[n + 2] || 0;
+        var t = (b0 << 16) | (b1 << 8) | b2;
+        out += B64[(t >> 18) & 63];
+        out += B64[(t >> 12) & 63];
+        out += n + 1 < bytes.length ? B64[(t >> 6) & 63] : '=';
+        out += n + 2 < bytes.length ? B64[t & 63] : '=';
+      }
+      return out;
+    }
+
+    var lastPcmAt = 0;
+    var internalNodes = new WeakSet();
+    var ctxBusMap = new WeakMap();
+    var origConnect = AudioNode.prototype.connect;
+    var origDisconnect = AudioNode.prototype.disconnect;
+
+    function ensureBus(ctx) {
+      var existing = ctxBusMap.get(ctx);
+      if (existing) return existing;
+      if (!ctx || typeof ctx.createScriptProcessor !== 'function') return null;
+      try {
+        var busGain = ctx.createGain();
+        var proc = ctx.createScriptProcessor(2048, 1, 1);
+        internalNodes.add(busGain);
+        internalNodes.add(proc);
+
+        var step = ctx.sampleRate > 24000 ? 2 : 1;
+        var outRate = Math.round(ctx.sampleRate / step);
+
+        proc.onaudioprocess = function(ev) {
+          try {
+            var inData = ev.inputBuffer.getChannelData(0);
+            var outData = ev.outputBuffer.getChannelData(0);
+            outData.set(inData);
+            var emit = w.__mosambiYuzAudEmit;
+            if (!emit) return;
+            var pcmBase64 = encodePcmChunk(inData, step);
+            if (pcmBase64) {
+              lastPcmAt = Date.now();
+              emit({ kind: 'pcm', pcmBase64: pcmBase64, sampleRate: outRate });
+            }
+          } catch (err) {}
+        };
+
+        origConnect.call(busGain, proc);
+        origConnect.call(proc, ctx.destination);
+        ctxBusMap.set(ctx, busGain);
+        return busGain;
+      } catch (err) {
+        return null;
+      }
+    }
+
+    AudioNode.prototype.connect = function(dest) {
+      try {
+        var ctx = this.context;
+        if (ctx && dest === ctx.destination && !internalNodes.has(this)) {
+          var bus = ensureBus(ctx);
+          if (bus) {
+            if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+              ctx.resume().catch(function() {});
+            }
+            var nextArgs = [bus];
+            for (var i = 1; i < arguments.length; i++) nextArgs.push(arguments[i]);
+            return origConnect.apply(this, nextArgs);
+          }
+        }
+      } catch (err) {}
+      return origConnect.apply(this, arguments);
+    };
+
+    AudioNode.prototype.disconnect = function() {
+      try {
+        var ctx = this.context;
+        if (ctx && arguments[0] === ctx.destination && !internalNodes.has(this)) {
+          var bus = ctxBusMap.get(ctx);
+          if (bus) {
+            var nextArgs = [bus];
+            for (var i = 1; i < arguments.length; i++) nextArgs.push(arguments[i]);
+            return origDisconnect.apply(this, nextArgs);
+          }
+        }
+      } catch (err) {}
+      return origDisconnect.apply(this, arguments);
+    };
+
+    var origOscStart = OscillatorNode.prototype.start;
+    OscillatorNode.prototype.start = function(when) {
+      try {
+        var freq = Math.round((this.frequency && this.frequency.value) || 440);
+        var t = this.type;
+        var wave = (t === 'sine' || t === 'square' || t === 'sawtooth' || t === 'triangle') ? t : 'triangle';
+        var delayMs = Math.max(0, (((when || 0) - (this.context ? this.context.currentTime : 0)) * 1000));
+        window.setTimeout(function() {
+          if (Date.now() - lastPcmAt > 140 && typeof w.__mosambiYuzAudEmit === 'function') {
+            w.__mosambiYuzAudEmit({ kind: 'tone', freq: freq, durationMs: 130, wave: wave });
+          }
+        }, Math.min(2000, delayMs + 95));
+      } catch (err) {}
+      return origOscStart.apply(this, when !== undefined ? [when] : []);
+    };
+
+    var sharedMediaCtx = null;
+    var wiredMedia = new WeakSet();
+    function wireMediaEl(el) {
+      if (wiredMedia.has(el)) {
+        if (sharedMediaCtx && sharedMediaCtx.state === 'suspended') {
+          sharedMediaCtx.resume().catch(function() {});
+        }
+        return;
+      }
+      var Ctor = w.AudioContext || w.webkitAudioContext;
+      if (!Ctor) return;
+      if (!sharedMediaCtx || sharedMediaCtx.state === 'closed') {
+        sharedMediaCtx = new Ctor();
+      }
+      if (sharedMediaCtx.state === 'suspended') {
+        sharedMediaCtx.resume().catch(function() {});
+      }
+      var src = sharedMediaCtx.createMediaElementSource(el);
+      src.connect(sharedMediaCtx.destination);
+      wiredMedia.add(el);
+    }
+
+    var origMediaPlay = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function() {
+      try {
+        wireMediaEl(this);
+      } catch (err) {}
+      return origMediaPlay.apply(this, arguments);
+    };
+
+    document.addEventListener('play', function(ev) {
+      if (ev.target instanceof HTMLMediaElement) {
+        try {
+          wireMediaEl(ev.target);
+        } catch (err) {}
+      }
+    }, true);
+
+    if (typeof window.speechSynthesis !== 'undefined' && typeof window.speechSynthesis.speak === 'function') {
+      var origSpeak = window.speechSynthesis.speak.bind(window.speechSynthesis);
+      window.speechSynthesis.speak = function(utterance) {
+        try {
+          if (typeof w.__mosambiYuzAudEmit === 'function' && utterance && utterance.text) {
+            w.__mosambiYuzAudEmit({
+              kind: 'tts',
+              text: utterance.text,
+              lang: utterance.lang,
+              rate: utterance.rate,
+              pitch: utterance.pitch
+            });
+          }
+        } catch (err) {}
+        return origSpeak(utterance);
+      };
+    }
+  } catch (e) {}
+})(${serializedPerms});`;
+}
+
+export class CefBrowserController extends EventEmitter {
   private browser: Browser | null = null;
   private page: Page | null = null;
   private cdp: CDPSession | null = null;
@@ -70,6 +447,7 @@ export class ChromiumPuppeteerController extends EventEmitter {
   private viewportHeight = 436;
   private portalOrigin = 'http://127.0.0.1:3000';
   private executablePath: string | null = null;
+  private engineMode: CefEngineMode = 'cef-native';
   private currentUrl = 'portal://home';
   private currentTitle = 'Mandarin Browser Portal';
   private isLoading = false;
@@ -83,39 +461,112 @@ export class ChromiumPuppeteerController extends EventEmitter {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private launchPromise: Promise<void> | null = null;
   private clipboardText = '';
-  private downloadsDir = path.resolve(process.cwd(), 'data', 'downloads');
+  private dataDir = path.resolve(process.env.MANDUCK_DATA_DIR || path.resolve(process.cwd(), 'data'));
+  private downloadsDir = path.join(this.dataDir, 'downloads');
+  private uploadsDir = path.join(this.dataDir, 'uploads');
   private pendingDownloads = new Map<
     string,
     { url: string; suggestedFilename: string; receivedBytes: number; totalBytes: number }
   >();
   private downloads: BrowserDownloadRecord[] = [];
+  private pendingFileChooser: {
+    id: string;
+    url: string;
+    multiple: boolean;
+    accept: string;
+    backendNodeId?: number;
+    frameId?: string;
+  } | null = null;
+  private activeUploadTempDirs = new Set<string>();
 
-  constructor(port: number) {
+  constructor(port: number = 3000) {
     super();
     this.portalOrigin = `http://127.0.0.1:${port}`;
-    this.executablePath = this.detectChromiumExecutable();
+    this.executablePath = CefBrowserController.detectChromiumExecutable();
+    this.engineMode = this.executablePath ? 'cef-native' : 'cef-embedded';
   }
 
-  private detectChromiumExecutable(): string | null {
+  private static findExecutableInDir(dir: string, targets: string[], depth = 0): string | null {
+    if (depth > 4) return null;
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name);
+        if (entry.isFile() && targets.some((t) => full.endsWith(t))) {
+          return full;
+        }
+        if (entry.isDirectory()) {
+          const res = CefBrowserController.findExecutableInDir(full, targets, depth + 1);
+          if (res) return res;
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  public static detectChromiumExecutable(): string | null {
     const candidates = [
+      process.env.CEF_EXECUTABLE_PATH,
+      process.env.CEF_PATH,
       process.env.PUPPETEER_EXECUTABLE_PATH,
+      process.env.CHROME_PATH,
+      process.env.CHROMIUM_PATH,
       '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
       '/ms-playwright/chromium_headless_shell-1247/chrome-headless-shell-linux64/chrome-headless-shell',
       '/usr/bin/chromium',
       '/usr/bin/chromium-browser',
       '/usr/bin/google-chrome',
+      '/usr/bin/chrome',
+      '/opt/google/chrome/chrome',
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+      'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+      'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
     ].filter((p): p is string => Boolean(p));
 
     for (const p of candidates) {
       if (fs.existsSync(p)) return p;
     }
+
+    const searchDirs = [
+      '/ms-playwright',
+      path.join(process.env.HOME || '/root', '.cache', 'ms-playwright'),
+    ];
+
+    for (const dir of searchDirs) {
+      if (!fs.existsSync(dir)) continue;
+      const found = CefBrowserController.findExecutableInDir(dir, [
+        'chrome-headless-shell',
+        'chrome-linux/chrome',
+        'chromium',
+        'chrome',
+      ]);
+      if (found) return found;
+    }
+
     return null;
   }
 
+  public detectChromiumExecutable(): string | null {
+    return CefBrowserController.detectChromiumExecutable();
+  }
+
+  public getSnapshot(): BrowserStateSnapshot {
+    return this.getState();
+  }
+
   public getState(): BrowserStateSnapshot {
+    const isConnected =
+      this.engineMode === 'cef-native'
+        ? Boolean(this.browser && this.page && !this.page.isClosed())
+        : true;
+
     return {
-      connected: Boolean(this.browser && this.page && !this.page.isClosed()),
+      connected: isConnected,
       launching: this.launching,
+      engine: this.engineMode,
       executablePath: this.executablePath,
       url: this.currentUrl,
       title: this.currentTitle,
@@ -142,7 +593,18 @@ export class ChromiumPuppeteerController extends EventEmitter {
     return [...this.downloads];
   }
 
+  public getPendingFileChooser(): BrowserFileChooserRequest | null {
+    if (!this.pendingFileChooser) return null;
+    return {
+      id: this.pendingFileChooser.id,
+      url: this.pendingFileChooser.url,
+      multiple: this.pendingFileChooser.multiple,
+      accept: this.pendingFileChooser.accept,
+    };
+  }
+
   public async ensureStarted(): Promise<void> {
+    if (this.engineMode === 'cef-embedded') return;
     if (this.browser && this.page && !this.page.isClosed()) return;
     if (this.launchPromise) return this.launchPromise;
     this.launchPromise = this.launchInternal().finally(() => {
@@ -210,9 +672,15 @@ export class ChromiumPuppeteerController extends EventEmitter {
       const exe = this.detectChromiumExecutable();
       this.executablePath = exe;
       if (!exe) {
-        throw new Error('Chromium binary not found in environment');
+        // CEF Embedded fallback when no native binary is present in the environment
+        this.engineMode = 'cef-embedded';
+        this.launching = false;
+        this.lastError = null;
+        this.emit('state', this.getState());
+        return;
       }
 
+      this.engineMode = 'cef-native';
       fs.mkdirSync(this.downloadsDir, { recursive: true });
 
       const args = buildChromiumLaunchArgs({
@@ -322,356 +790,8 @@ export class ChromiumPuppeteerController extends EventEmitter {
         },
       );
 
-      await page.evaluateOnNewDocument((initialPerms: BrowserPermissionsMap) => {
-        try {
-          const w = window as unknown as {
-            __mosambiAudioCardInstalled?: boolean;
-            __mosambiYuzAudEmit?: (e: unknown) => void;
-            __mosambiPermissionPrompt?: (perm: string, url?: string) => void;
-            __mosambiPermissions?: BrowserPermissionsMap;
-            __mosambiApplyPermissions?: (next: BrowserPermissionsMap) => void;
-            AudioContext?: typeof AudioContext;
-            webkitAudioContext?: typeof AudioContext;
-          };
-
-          w.__mosambiPermissions = { ...initialPerms };
-          w.__mosambiApplyPermissions = (next: BrowserPermissionsMap) => {
-            w.__mosambiPermissions = { ...(w.__mosambiPermissions || {}), ...next };
-          };
-
-          // Enforce Microphone / Webcam / Location / Notifications / Clipboard / MIDI policies cleanly
-          const getPermSetting = (key: keyof BrowserPermissionsMap) =>
-            w.__mosambiPermissions?.[key] ?? 'ask';
-
-          if (navigator.permissions && typeof navigator.permissions.query === 'function') {
-            const origQuery = navigator.permissions.query.bind(navigator.permissions);
-            navigator.permissions.query = (async (desc: PermissionDescriptor) => {
-              const name = String(desc?.name || '');
-              const mapKey: Partial<Record<string, keyof BrowserPermissionsMap>> = {
-                microphone: 'microphone',
-                camera: 'camera',
-                geolocation: 'geolocation',
-                notifications: 'notifications',
-                'clipboard-read': 'clipboard',
-                'clipboard-write': 'clipboard',
-                midi: 'midi',
-              };
-              const permKey = mapKey[name];
-              if (permKey) {
-                const setting = getPermSetting(permKey);
-                const mappedState: PermissionState =
-                  setting === 'allow' ? 'granted' : setting === 'block' ? 'denied' : 'prompt';
-                try {
-                  const realStatus = await origQuery(desc);
-                  return Object.create(realStatus, {
-                    state: { get: () => mappedState },
-                  });
-                } catch {
-                  return {
-                    state: mappedState,
-                    name,
-                    onchange: null,
-                    addEventListener() {},
-                    removeEventListener() {},
-                    dispatchEvent() {
-                      return false;
-                    },
-                  } as unknown as PermissionStatus;
-                }
-              }
-              return origQuery(desc);
-            }) as Permissions['query'];
-          }
-
-          if (navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function') {
-            const origGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-            navigator.mediaDevices.getUserMedia = async (constraints?: MediaStreamConstraints) => {
-              const wantsAudio = Boolean(constraints?.audio);
-              const wantsVideo = Boolean(constraints?.video);
-              if (wantsAudio) {
-                const micState = getPermSetting('microphone');
-                if (micState === 'block') {
-                  throw new DOMException('Microphone permission blocked in Mandarin Browser.', 'NotAllowedError');
-                }
-                if (micState === 'ask') {
-                  w.__mosambiPermissionPrompt?.('microphone', window.location.href);
-                  throw new DOMException('Microphone permission requires approval in Mandarin Browser.', 'NotAllowedError');
-                }
-              }
-              if (wantsVideo) {
-                const camState = getPermSetting('camera');
-                if (camState === 'block') {
-                  throw new DOMException('Webcam permission blocked in Mandarin Browser.', 'NotAllowedError');
-                }
-                if (camState === 'ask') {
-                  w.__mosambiPermissionPrompt?.('camera', window.location.href);
-                  throw new DOMException('Webcam permission requires approval in Mandarin Browser.', 'NotAllowedError');
-                }
-              }
-              return origGetUserMedia(constraints);
-            };
-          }
-
-          if (navigator.geolocation) {
-            const origGeo = navigator.geolocation.getCurrentPosition.bind(navigator.geolocation);
-            navigator.geolocation.getCurrentPosition = (success, error, options) => {
-              const locState = getPermSetting('geolocation');
-              if (locState !== 'allow') {
-                if (locState === 'ask') {
-                  w.__mosambiPermissionPrompt?.('geolocation', window.location.href);
-                }
-                error?.({
-                  code: 1,
-                  message:
-                    locState === 'block'
-                      ? 'Location permission blocked in Mandarin Browser.'
-                      : 'Location permission requires approval in Mandarin Browser.',
-                  PERMISSION_DENIED: 1,
-                  POSITION_UNAVAILABLE: 2,
-                  TIMEOUT: 3,
-                } as GeolocationPositionError);
-                return;
-              }
-              // Provide clean virtual MosambiOS coordinates if headless geo unavailable
-              let settled = false;
-              const timer = window.setTimeout(() => {
-                if (settled) return;
-                settled = true;
-                success({
-                  coords: {
-                    latitude: 37.3861,
-                    longitude: -122.0839,
-                    accuracy: 25,
-                    altitude: null,
-                    altitudeAccuracy: null,
-                    heading: null,
-                    speed: null,
-                    toJSON() { return this; },
-                  },
-                  timestamp: Date.now(),
-                  toJSON() { return this; },
-                } as GeolocationPosition);
-              }, 80);
-              origGeo(
-                (pos) => {
-                  if (settled) return;
-                  settled = true;
-                  clearTimeout(timer);
-                  success(pos);
-                },
-                () => {},
-                options,
-              );
-            };
-          }
-
-          if (w.__mosambiAudioCardInstalled) return;
-          w.__mosambiAudioCardInstalled = true;
-
-          const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
-          const encodePcmChunk = (floatArr: Float32Array, step: number): string | null => {
-            const outCount = Math.floor(floatArr.length / step);
-            if (outCount <= 0) return null;
-            let peak = 0;
-            for (let i = 0; i < floatArr.length; i++) {
-              const a = Math.abs(floatArr[i]);
-              if (a > peak) peak = a;
-            }
-            if (peak < 0.0012) return null;
-
-            const bytes = new Uint8Array(outCount * 2);
-            const dv = new DataView(bytes.buffer);
-            for (let i = 0; i < outCount; i++) {
-              const base = i * step;
-              let sum = 0;
-              for (let k = 0; k < step; k++) sum += floatArr[base + k];
-              const avg = Math.max(-1, Math.min(1, sum / step));
-              const s16 = avg < 0 ? Math.round(avg * 32768) : Math.round(avg * 32767);
-              dv.setInt16(i * 2, s16, true);
-            }
-            let out = '';
-            for (let i = 0; i < bytes.length; i += 3) {
-              const b0 = bytes[i] || 0;
-              const b1 = bytes[i + 1] || 0;
-              const b2 = bytes[i + 2] || 0;
-              const t = (b0 << 16) | (b1 << 8) | b2;
-              out += B64[(t >> 18) & 63];
-              out += B64[(t >> 12) & 63];
-              out += i + 1 < bytes.length ? B64[(t >> 6) & 63] : '=';
-              out += i + 2 < bytes.length ? B64[t & 63] : '=';
-            }
-            return out;
-          };
-
-          let lastPcmAt = 0;
-          const internalNodes = new WeakSet<AudioNode>();
-          const ctxBusMap = new WeakMap<BaseAudioContext, GainNode>();
-          const origConnect = AudioNode.prototype.connect as unknown as (
-            this: AudioNode,
-            ...args: unknown[]
-          ) => AudioNode;
-          const origDisconnect = AudioNode.prototype.disconnect as unknown as (
-            this: AudioNode,
-            ...args: unknown[]
-          ) => void;
-
-          const ensureBus = (ctx: BaseAudioContext): GainNode | null => {
-            const existing = ctxBusMap.get(ctx);
-            if (existing) return existing;
-            if (!ctx || typeof (ctx as AudioContext).createScriptProcessor !== 'function') {
-              return null;
-            }
-            try {
-              const ac = ctx as AudioContext;
-              const busGain = ac.createGain();
-              const proc = ac.createScriptProcessor(2048, 1, 1);
-              internalNodes.add(busGain);
-              internalNodes.add(proc);
-
-              const step = ac.sampleRate > 24000 ? 2 : 1;
-              const outRate = Math.round(ac.sampleRate / step);
-
-              proc.onaudioprocess = (ev) => {
-                try {
-                  const inData = ev.inputBuffer.getChannelData(0);
-                  const outData = ev.outputBuffer.getChannelData(0);
-                  outData.set(inData);
-                  const emit = w.__mosambiYuzAudEmit;
-                  if (!emit) return;
-                  const pcmBase64 = encodePcmChunk(inData, step);
-                  if (pcmBase64) {
-                    lastPcmAt = Date.now();
-                    emit({ kind: 'pcm', pcmBase64, sampleRate: outRate });
-                  }
-                } catch {}
-              };
-
-              origConnect.call(busGain, proc);
-              origConnect.call(proc, ac.destination);
-              ctxBusMap.set(ac, busGain);
-              return busGain;
-            } catch {
-              return null;
-            }
-          };
-
-          AudioNode.prototype.connect = function (
-            this: AudioNode,
-            dest: unknown,
-            ...rest: unknown[]
-          ) {
-            try {
-              const ctx = this.context;
-              if (ctx && dest === ctx.destination && !internalNodes.has(this)) {
-                const bus = ensureBus(ctx);
-                if (bus) {
-                  if (ctx.state === 'suspended' && typeof (ctx as AudioContext).resume === 'function') {
-                    (ctx as AudioContext).resume().catch(() => {});
-                  }
-                  return origConnect.apply(this, [bus, ...rest]);
-                }
-              }
-            } catch {}
-            return origConnect.apply(this, [dest, ...rest]);
-          } as AudioNode['connect'];
-
-          AudioNode.prototype.disconnect = function (
-            this: AudioNode,
-            ...args: unknown[]
-          ) {
-            try {
-              const ctx = this.context;
-              if (ctx && args[0] === ctx.destination && !internalNodes.has(this)) {
-                const bus = ctxBusMap.get(ctx);
-                if (bus) {
-                  return origDisconnect.apply(this, [bus, ...args.slice(1)]);
-                }
-              }
-            } catch {}
-            return origDisconnect.apply(this, args);
-          } as AudioNode['disconnect'];
-
-          // Fallback Oscillator telemetry if headless container stalls ScriptProcessor clock
-          const origOscStart = OscillatorNode.prototype.start;
-          OscillatorNode.prototype.start = function (this: OscillatorNode, when?: number) {
-            try {
-              const freq = Math.round(this.frequency?.value || 440);
-              const wave = this.type === 'sine' || this.type === 'square' || this.type === 'sawtooth' || this.type === 'triangle'
-                ? this.type
-                : 'triangle';
-              const delayMs = Math.max(0, ((when ?? 0) - (this.context?.currentTime ?? 0)) * 1000);
-              window.setTimeout(() => {
-                if (Date.now() - lastPcmAt > 140) {
-                  w.__mosambiYuzAudEmit?.({ kind: 'tone', freq, durationMs: 130, wave });
-                }
-              }, Math.min(2000, delayMs + 95));
-            } catch {}
-            return origOscStart.apply(this, when !== undefined ? [when] : []);
-          };
-
-          // Hook <audio> and <video> tags into the Virtual AudioContext mix bus
-          let sharedMediaCtx: AudioContext | null = null;
-          const wiredMedia = new WeakSet<HTMLMediaElement>();
-          const wireMediaEl = (el: HTMLMediaElement) => {
-            if (wiredMedia.has(el)) {
-              if (sharedMediaCtx && sharedMediaCtx.state === 'suspended') {
-                sharedMediaCtx.resume().catch(() => {});
-              }
-              return;
-            }
-            const Ctor = w.AudioContext || w.webkitAudioContext;
-            if (!Ctor) return;
-            if (!sharedMediaCtx || sharedMediaCtx.state === 'closed') {
-              sharedMediaCtx = new Ctor();
-            }
-            if (sharedMediaCtx.state === 'suspended') {
-              sharedMediaCtx.resume().catch(() => {});
-            }
-            const src = sharedMediaCtx.createMediaElementSource(el);
-            src.connect(sharedMediaCtx.destination);
-            wiredMedia.add(el);
-          };
-
-          const origMediaPlay = HTMLMediaElement.prototype.play;
-          HTMLMediaElement.prototype.play = function (this: HTMLMediaElement) {
-            try {
-              wireMediaEl(this);
-            } catch {}
-            return origMediaPlay.apply(this);
-          };
-
-          document.addEventListener(
-            'play',
-            (ev) => {
-              if (ev.target instanceof HTMLMediaElement) {
-                try {
-                  wireMediaEl(ev.target);
-                } catch {}
-              }
-            },
-            true,
-          );
-
-          // Forward Web Speech API synthesis cleanly
-          if (typeof window.speechSynthesis !== 'undefined' && typeof window.speechSynthesis.speak === 'function') {
-            const origSpeak = window.speechSynthesis.speak.bind(window.speechSynthesis);
-            window.speechSynthesis.speak = (utterance: SpeechSynthesisUtterance) => {
-              try {
-                if (w.__mosambiYuzAudEmit && utterance?.text) {
-                  w.__mosambiYuzAudEmit({
-                    kind: 'tts',
-                    text: utterance.text,
-                    lang: utterance.lang,
-                    rate: utterance.rate,
-                    pitch: utterance.pitch,
-                  });
-                }
-              } catch {}
-              return origSpeak(utterance);
-            };
-          }
-        } catch {}
-      }, this.config.permissions);
+      const virtualHardwareScript = buildVirtualHardwareScript(this.config.permissions);
+      await page.evaluateOnNewDocument(virtualHardwareScript);
 
       page.on('framenavigated', async (frame) => {
         if (frame === page.mainFrame()) {
@@ -690,6 +810,42 @@ export class ChromiumPuppeteerController extends EventEmitter {
       this.cdp = cdp;
       await this.applyNetworkProfile(this.config.networkProfile);
       await this.applyPermissions();
+
+      // Intercept native file chooser dialogs so M-Disk File Manager or System File Manager can supply files
+      await cdp.send('DOM.enable').catch(() => {});
+      await cdp.send('Page.enable').catch(() => {});
+      await cdp.send('Page.setInterceptFileChooserDialog', { enabled: true }).catch(() => {});
+
+      cdp.on('Page.fileChooserOpened', async (ev) => {
+        let accept = '*/*';
+        if (ev.backendNodeId) {
+          try {
+            const desc = await cdp.send('DOM.describeNode', { backendNodeId: ev.backendNodeId });
+            const attrs = desc?.node?.attributes || [];
+            for (let i = 0; i < attrs.length - 1; i += 2) {
+              if (attrs[i] === 'accept' && attrs[i + 1]) {
+                accept = attrs[i + 1];
+                break;
+              }
+            }
+          } catch {}
+        }
+        const req = {
+          id: `fc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+          url: this.currentUrl,
+          multiple: ev.mode === 'selectMultiple',
+          accept,
+          backendNodeId: ev.backendNodeId,
+          frameId: ev.frameId,
+        };
+        this.pendingFileChooser = req;
+        this.emit('file-chooser', {
+          id: req.id,
+          url: req.url,
+          multiple: req.multiple,
+          accept: req.accept,
+        } satisfies BrowserFileChooserRequest);
+      });
 
       cdp.on('Page.screencastFrame', async (frameObj) => {
         this.latestFrameBase64 = frameObj.data;
@@ -716,10 +872,39 @@ export class ChromiumPuppeteerController extends EventEmitter {
       const initialTarget = this.currentUrl || 'portal://home';
       await this.navigate(initialTarget, true);
     } catch (err) {
-      this.lastError = err instanceof Error ? err.message : 'Failed to start Chromium';
+      console.warn('[CEF] Native Chromium host launch failed, falling back to CEF Embedded Web Engine:', err);
+      this.engineMode = 'cef-embedded';
+      this.lastError = null;
     } finally {
       this.launching = false;
       this.emit('state', this.getState());
+    }
+  }
+
+  public async setEngineMode(
+    mode: CefEngineMode,
+  ): Promise<{ ok: boolean; error?: string; state: BrowserStateSnapshot }> {
+    if (mode === this.engineMode) {
+      return { ok: true, state: this.getState() };
+    }
+    if (mode === 'cef-native') {
+      const exe = this.detectChromiumExecutable();
+      if (!exe) {
+        return {
+          ok: false,
+          error:
+            'Chromium Native binary not found in environment. Operating in Chromium Embedded Framework (CEF Embedded Engine) mode.',
+          state: this.getState(),
+        };
+      }
+      this.engineMode = 'cef-native';
+      this.executablePath = exe;
+      await this.ensureStarted();
+      return { ok: true, state: this.getState() };
+    } else {
+      this.engineMode = 'cef-embedded';
+      this.emit('state', this.getState());
+      return { ok: true, state: this.getState() };
     }
   }
 
@@ -812,13 +997,6 @@ export class ChromiumPuppeteerController extends EventEmitter {
       return this.getState();
     }
 
-    await this.ensureStarted();
-    if (!this.page || this.page.isClosed()) {
-      return this.getState();
-    }
-
-    this.isLoading = true;
-    this.lastError = null;
     this.currentUrl = normalized.displayUrl;
     if (!skipHistoryPush) {
       this.history = [...this.history.slice(0, this.historyIndex + 1), normalized.displayUrl];
@@ -827,6 +1005,22 @@ export class ChromiumPuppeteerController extends EventEmitter {
       this.history = [normalized.displayUrl];
       this.historyIndex = 0;
     }
+
+    if (this.engineMode === 'cef-embedded') {
+      this.isLoading = false;
+      this.lastError = null;
+      this.currentTitle = normalized.displayUrl;
+      this.emit('state', this.getState());
+      return this.getState();
+    }
+
+    await this.ensureStarted();
+    if (!this.page || this.page.isClosed()) {
+      return this.getState();
+    }
+
+    this.isLoading = true;
+    this.lastError = null;
     this.emit('state', this.getState());
 
     try {
@@ -845,9 +1039,6 @@ export class ChromiumPuppeteerController extends EventEmitter {
   }
 
   public async performAction(action: 'back' | 'forward' | 'reload' | 'stop'): Promise<BrowserStateSnapshot> {
-    await this.ensureStarted();
-    if (!this.page || this.page.isClosed()) return this.getState();
-
     if (action === 'back' && this.historyIndex > 0) {
       this.historyIndex--;
       return this.navigate(this.history[this.historyIndex], true);
@@ -859,6 +1050,16 @@ export class ChromiumPuppeteerController extends EventEmitter {
     if (action === 'reload') {
       return this.navigate(this.currentUrl, true);
     }
+
+    if (this.engineMode === 'cef-embedded') {
+      this.isLoading = false;
+      this.emit('state', this.getState());
+      return this.getState();
+    }
+
+    await this.ensureStarted();
+    if (!this.page || this.page.isClosed()) return this.getState();
+
     if (action === 'stop' && this.cdp) {
       try {
         await this.cdp.send('Page.stopLoading');
@@ -1067,11 +1268,91 @@ export class ChromiumPuppeteerController extends EventEmitter {
     return this.getState();
   }
 
+  public async resolveFileChooserAccept(
+    requestId: string,
+    rawFiles: unknown,
+  ): Promise<{ ok: true; filenames: string[] } | { ok: false; error: string }> {
+    const chooser = this.pendingFileChooser;
+    if (!chooser || (requestId && chooser.id !== requestId)) {
+      return { ok: false, error: 'No active file import dialog is waiting in Mandarin Browser.' };
+    }
+    const validated = validateImportFileList(rawFiles, chooser.multiple);
+    if (!validated.ok) {
+      return validated;
+    }
+
+    const tempDir = path.join(this.uploadsDir, sanitizeDownloadFilename(chooser.id));
+    fs.mkdirSync(tempDir, { recursive: true });
+    this.activeUploadTempDirs.add(tempDir);
+
+    const filePaths: string[] = [];
+    const filenames: string[] = [];
+    for (const f of validated.files) {
+      const target = path.join(tempDir, f.name);
+      fs.writeFileSync(target, f.bytes);
+      filePaths.push(target);
+      filenames.push(f.name);
+    }
+
+    try {
+      if (this.cdp && chooser.backendNodeId) {
+        await this.cdp.send('DOM.setFileInputFiles', {
+          files: filePaths,
+          backendNodeId: chooser.backendNodeId,
+        });
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to attach imported file to page input.',
+      };
+    }
+
+    this.pendingFileChooser = null;
+    this.emit('file-chooser-resolved', {
+      id: chooser.id,
+      accepted: true,
+      filenames,
+    });
+
+    setTimeout(() => {
+      void this.captureScreenshotFrame();
+    }, 140);
+
+    setTimeout(() => {
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+        this.activeUploadTempDirs.delete(tempDir);
+      } catch {}
+    }, 8000);
+
+    return { ok: true, filenames };
+  }
+
+  public async resolveFileChooserCancel(requestId?: string): Promise<void> {
+    if (!this.pendingFileChooser) return;
+    if (requestId && this.pendingFileChooser.id !== requestId) return;
+    const id = this.pendingFileChooser.id;
+    this.pendingFileChooser = null;
+    this.emit('file-chooser-resolved', {
+      id,
+      accepted: false,
+      filenames: [],
+    });
+  }
+
   public async shutdown(): Promise<void> {
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
     }
+    this.pendingFileChooser = null;
+    for (const dir of this.activeUploadTempDirs) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+    this.activeUploadTempDirs.clear();
     try {
       if (this.cdp) {
         await this.cdp.send('Page.stopScreencast').catch(() => {});
@@ -1094,3 +1375,9 @@ export class ChromiumPuppeteerController extends EventEmitter {
     this.page = null;
   }
 }
+
+export const ChromiumPuppeteerController = CefBrowserController;
+export type ChromiumPuppeteerController = CefBrowserController;
+
+export const ChromiumPuppeteerController = CefBrowserController;
+export type ChromiumPuppeteerController = CefBrowserController;

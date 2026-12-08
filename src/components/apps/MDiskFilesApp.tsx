@@ -1,6 +1,7 @@
-import React, { useEffect, useState } from 'react';
-import { Folder, FileText, Plus, Trash2, Play, Save, ArrowUp } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
+import { Folder, FileText, Plus, Trash2, Play, Save, ArrowUp, Upload } from 'lucide-react';
 import type { MDiskDevice, MDiskNode } from '../../vm/mdiskFs';
+import { formatDownloadedBytesForMDisk, sanitizeDownloadFilename } from '../../vm/browserCapabilities';
 
 interface MDiskFilesAppProps {
   mdisk: MDiskDevice;
@@ -26,6 +27,7 @@ export const MDiskFilesApp: React.FC<MDiskFilesAppProps> = ({
   const [editorText, setEditorText] = useState('');
   const [newName, setNewName] = useState('');
   const [statusMsg, setStatusMsg] = useState('');
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (initialPath) {
@@ -92,6 +94,32 @@ export const MDiskFilesApp: React.FC<MDiskFilesAppProps> = ({
     setStatusMsg(`Deleted ${node.path}`);
   };
 
+  const handleImportSystemFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    let lastNode: MDiskNode | null = null;
+    for (const file of Array.from(fileList)) {
+      const buf = await file.arrayBuffer();
+      const safeName = sanitizeDownloadFilename(file.name);
+      const formatted = formatDownloadedBytesForMDisk(
+        new Uint8Array(buf),
+        safeName,
+        'system://file-manager',
+      );
+      const targetPath = mdisk.normalizePath(safeName, cwd);
+      lastNode = mdisk.writeFile(targetPath, formatted.content);
+    }
+    if (lastNode) {
+      setSelectedFile(lastNode);
+      setEditorText(lastNode.content);
+      onRefreshDisk();
+      setStatusMsg(
+        fileList.length === 1
+          ? `Imported ${lastNode.name} into ${cwd}`
+          : `Imported ${fileList.length} files into ${cwd}`,
+      );
+    }
+  };
+
   return (
     <div className="flex flex-col h-full bg-[#202024] text-stone-100">
       <div className="px-3 py-2 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 bg-[#26262B]">
@@ -136,6 +164,26 @@ export const MDiskFilesApp: React.FC<MDiskFilesAppProps> = ({
         >
           <Plus className="w-3 h-3" />
           Folder
+        </button>
+        <input
+          ref={importInputRef}
+          type="file"
+          multiple
+          onChange={(e) => {
+            void handleImportSystemFiles(e.target.files);
+            e.target.value = '';
+          }}
+          aria-label="Import file from System File Manager"
+          className="hidden"
+        />
+        <button
+          type="button"
+          onClick={() => importInputRef.current?.click()}
+          title="Import from System File Manager"
+          className="px-2.5 py-1 bg-[#E95420] hover:bg-[#F26D3D] text-white font-medium rounded-md text-xs inline-flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Upload className="w-3 h-3" />
+          Import
         </button>
       </div>
 

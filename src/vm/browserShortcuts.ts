@@ -8,6 +8,8 @@ export type BrowserShortcutAction =
   | { kind: 'back' }
   | { kind: 'forward' }
   | { kind: 'paste' }
+  | { kind: 'cef-shortcut'; shortcut: BrowserShortcutCommand }
+  | { kind: 'cef-key'; key: string }
   | { kind: 'puppeteer-shortcut'; shortcut: BrowserShortcutCommand }
   | { kind: 'puppeteer-key'; key: string }
   | { kind: 'ignore' };
@@ -46,19 +48,19 @@ export function classifyBrowserKeyEvent(e: BrowserKeyLike): BrowserShortcutActio
   if (mod && !alt) {
     if (lower === 'l') return { kind: 'focus-address' };
     if (lower === 'r') return { kind: 'reload' };
-    if (lower === 'a') return { kind: 'puppeteer-shortcut', shortcut: 'selectAll' };
-    if (lower === 'c') return { kind: 'puppeteer-shortcut', shortcut: 'copy' };
-    if (lower === 'x') return { kind: 'puppeteer-shortcut', shortcut: 'cut' };
+    if (lower === 'a') return { kind: 'cef-shortcut', shortcut: 'selectAll' };
+    if (lower === 'c') return { kind: 'cef-shortcut', shortcut: 'copy' };
+    if (lower === 'x') return { kind: 'cef-shortcut', shortcut: 'cut' };
     if (lower === 'v') return { kind: 'paste' };
     if (lower === 'z') {
-      return { kind: 'puppeteer-shortcut', shortcut: shift ? 'redo' : 'undo' };
+      return { kind: 'cef-shortcut', shortcut: shift ? 'redo' : 'undo' };
     }
     if (lower === 'y') {
-      return { kind: 'puppeteer-shortcut', shortcut: 'redo' };
+      return { kind: 'cef-shortcut', shortcut: 'redo' };
     }
   }
 
   const mappedKey = e.key === ' ' ? 'Space' : e.key;
   if (!mappedKey) return { kind: 'ignore' };
-  return { kind: 'puppeteer-key', key: mappedKey };
+  return { kind: 'cef-key', key: mappedKey };
 }

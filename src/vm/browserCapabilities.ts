@@ -214,3 +214,98 @@ export function formatDownloadedBytesForMDisk(
 
   return { content, isBinary: true, mimeType };
 }
+
+export interface BrowserFileChooserRequest {
+  id: string;
+  url: string;
+  multiple: boolean;
+  accept: string;
+}
+
+export interface BrowserImportFilePayload {
+  name: string;
+  base64?: string;
+  textContent?: string;
+}
+
+const MAX_IMPORT_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_IMPORT_FILES = 10;
+
+export function decodeMDiskFileForImport(
+  content: string,
+  filename: string,
+): { name: string; bytes: Uint8Array; base64: string } {
+  const safeName = sanitizeDownloadFilename(filename);
+  const marker = '[BINARY FILE DOWNLOADED VIA MANDARIN BROWSER]';
+  if (content.startsWith(marker)) {
+    const b64Match = content.match(/Base64\s*\([^)]+\):\s*\r?\n([A-Za-z0-9+/=\r\n]+)/);
+    if (b64Match && b64Match[1]) {
+      const cleanB64 = b64Match[1].replace(/\s+/g, '');
+      if (typeof Buffer !== 'undefined') {
+        const buf = Buffer.from(cleanB64, 'base64');
+        return {
+          name: safeName,
+          bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+          base64: cleanB64,
+        };
+      }
+      const bin = atob(cleanB64);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return { name: safeName, bytes: out, base64: cleanB64 };
+    }
+  }
+
+  const encoder = new TextEncoder();
+  const bytes = encoder.encode(content);
+  let base64 = '';
+  if (typeof Buffer !== 'undefined') {
+    base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  } else {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    base64 = btoa(bin);
+  }
+  return { name: safeName, bytes, base64 };
+}
+
+export function validateImportFileList(
+  rawFiles: unknown,
+  multiple: boolean,
+): { ok: true; files: Array<{ name: string; bytes: Uint8Array }> } | { ok: false; error: string } {
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+    return { ok: false, error: 'At least one file is required for import.' };
+  }
+  const capped = multiple ? rawFiles.slice(0, MAX_IMPORT_FILES) : [rawFiles[0]];
+  const parsed: Array<{ name: string; bytes: Uint8Array }> = [];
+
+  for (const item of capped) {
+    if (!item || typeof item !== 'object') {
+      return { ok: false, error: 'Invalid file import entry.' };
+    }
+    const rec = item as BrowserImportFilePayload;
+    const safeName = sanitizeDownloadFilename(typeof rec.name === 'string' ? rec.name : 'import.bin');
+    let bytes: Uint8Array;
+
+    if (typeof rec.base64 === 'string' && rec.base64.length > 0) {
+      const clean = rec.base64.replace(/\s+/g, '');
+      const buf = Buffer.from(clean, 'base64');
+      if (buf.byteLength > MAX_IMPORT_FILE_BYTES) {
+        return { ok: false, error: `${safeName} exceeds the 5 MB VM import limit.` };
+      }
+      bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    } else if (typeof rec.textContent === 'string') {
+      const enc = new TextEncoder().encode(rec.textContent);
+      if (enc.byteLength > MAX_IMPORT_FILE_BYTES) {
+        return { ok: false, error: `${safeName} exceeds the 5 MB VM import limit.` };
+      }
+      bytes = enc;
+    } else {
+      bytes = new Uint8Array(0);
+    }
+    parsed.push({ name: safeName, bytes });
+  }
+
+  return { ok: true, files: parsed };
+}
+
