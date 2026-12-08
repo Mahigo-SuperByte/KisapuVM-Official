@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { EventEmitter } from 'events';
-import puppeteer, { type Browser, type CDPSession, type Page } from 'puppeteer-core';
+import { chromium, type Browser, type CDPSession, type Page } from 'playwright';
 import {
   BROWSER_NETWORK_PROFILES,
   DEFAULT_BROWSER_CONFIG,
@@ -434,7 +434,7 @@ function buildVirtualHardwareScript(initialPerms: BrowserPermissionsMap): string
 })(${serializedPerms});`;
 }
 
-export class CefBrowserController extends EventEmitter {
+export class PlaywrightBrowserController extends EventEmitter {
   private browser: Browser | null = null;
   private page: Page | null = null;
   private cdp: CDPSession | null = null;
@@ -464,10 +464,6 @@ export class CefBrowserController extends EventEmitter {
   private dataDir = path.resolve(process.env.MANDUCK_DATA_DIR || path.resolve(process.cwd(), 'data'));
   private downloadsDir = path.join(this.dataDir, 'downloads');
   private uploadsDir = path.join(this.dataDir, 'uploads');
-  private pendingDownloads = new Map<
-    string,
-    { url: string; suggestedFilename: string; receivedBytes: number; totalBytes: number }
-  >();
   private downloads: BrowserDownloadRecord[] = [];
   private pendingFileChooser: {
     id: string;
@@ -482,7 +478,7 @@ export class CefBrowserController extends EventEmitter {
   constructor(port: number = 3000) {
     super();
     this.portalOrigin = `http://127.0.0.1:${port}`;
-    this.executablePath = CefBrowserController.detectChromiumExecutable();
+    this.executablePath = PlaywrightBrowserController.detectChromiumExecutable();
     this.engineMode = 'cef-native';
   }
 
@@ -496,7 +492,7 @@ export class CefBrowserController extends EventEmitter {
           return full;
         }
         if (entry.isDirectory()) {
-          const res = CefBrowserController.findExecutableInDir(full, targets, depth + 1);
+          const res = PlaywrightBrowserController.findExecutableInDir(full, targets, depth + 1);
           if (res) return res;
         }
       }
@@ -508,11 +504,9 @@ export class CefBrowserController extends EventEmitter {
     const candidates = [
       process.env.CEF_EXECUTABLE_PATH,
       process.env.CEF_PATH,
-      process.env.PUPPETEER_EXECUTABLE_PATH,
+      process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
       process.env.CHROME_PATH,
       process.env.CHROMIUM_PATH,
-      '/ms-playwright/chrome-headless-shell-linux64/chrome-headless-shell',
-      '/ms-playwright/chromium_headless_shell-1247/chrome-headless-shell-linux64/chrome-headless-shell',
       '/usr/bin/chromium',
       '/usr/bin/chromium-browser',
       '/usr/bin/google-chrome',
@@ -532,14 +526,17 @@ export class CefBrowserController extends EventEmitter {
 
     const searchDirs = [
       '/ms-playwright',
+      process.env.PLAYWRIGHT_BROWSERS_PATH,
       path.join(process.env.HOME || '/root', '.cache', 'ms-playwright'),
     ];
 
     for (const dir of searchDirs) {
       if (!fs.existsSync(dir)) continue;
-      const found = CefBrowserController.findExecutableInDir(dir, [
+      const found = PlaywrightBrowserController.findExecutableInDir(dir, [
         'chrome-headless-shell',
+        'chrome-headless-shell-linux64/chrome-headless-shell',
         'chrome-linux/chrome',
+        'chrome-linux64/chrome',
         'chromium',
         'chrome',
       ]);
@@ -550,7 +547,7 @@ export class CefBrowserController extends EventEmitter {
   }
 
   public detectChromiumExecutable(): string | null {
-    return CefBrowserController.detectChromiumExecutable();
+    return PlaywrightBrowserController.detectChromiumExecutable();
   }
 
   public getSnapshot(): BrowserStateSnapshot {
@@ -614,20 +611,11 @@ export class CefBrowserController extends EventEmitter {
   }
 
   private async handleCompletedDownload(
-    guid: string,
+    targetPath: string,
     meta: { url: string; suggestedFilename: string },
   ): Promise<void> {
     try {
-      const safeGuid = path.basename(guid);
-      const guidPath = path.join(this.downloadsDir, safeGuid);
-      const namedPath = path.join(this.downloadsDir, meta.suggestedFilename);
-      const targetPath = fs.existsSync(guidPath)
-        ? guidPath
-        : fs.existsSync(namedPath)
-          ? namedPath
-          : null;
-
-      if (!targetPath) return;
+      if (!fs.existsSync(targetPath)) return;
 
       const rawBuf = fs.readFileSync(targetPath);
       const cappedBytes = new Uint8Array(
@@ -674,7 +662,7 @@ export class CefBrowserController extends EventEmitter {
       if (!exe) {
         this.engineMode = 'cef-native';
         this.launching = false;
-        this.lastError = 'Chromium executable not found. Install Chromium or set PUPPETEER_EXECUTABLE_PATH.';
+        this.lastError = 'Chromium executable not found. Install Chromium or set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH.';
         this.emit('state', this.getState());
         return;
       }
@@ -686,58 +674,39 @@ export class CefBrowserController extends EventEmitter {
         ...this.config,
         permissions: { ...this.config.permissions, microphone: 'allow', camera: 'allow' },
       });
-      this.browser = await puppeteer.launch({
+      this.browser = await chromium.launch({
         executablePath: exe,
         headless: true,
         args,
-        defaultViewport: {
-          width: this.viewportWidth,
-          height: this.viewportHeight,
-          deviceScaleFactor: 1,
-        },
       });
 
-      // Browser-level CDP session for Download Detection + Site Permissions
-      const browserCdp = await this.browser.target().createCDPSession();
+      // Browser-level CDP session for Site Permissions.
+      const browserCdp = await this.browser.newBrowserCDPSession();
       this.browserCdp = browserCdp;
-      await browserCdp.send('Browser.setDownloadBehavior', {
-        behavior: 'allowAndName',
-        downloadPath: this.downloadsDir,
-        eventsEnabled: true,
-      });
 
-      browserCdp.on('Browser.downloadWillBegin', (ev) => {
-        const filename = sanitizeDownloadFilename(ev.suggestedFilename || 'download.bin');
-        this.pendingDownloads.set(ev.guid, {
-          url: ev.url || this.currentUrl,
-          suggestedFilename: filename,
-          receivedBytes: 0,
-          totalBytes: 0,
-        });
-      });
-
-      browserCdp.on('Browser.downloadProgress', async (ev) => {
-        const meta = this.pendingDownloads.get(ev.guid);
-        if (!meta) return;
-        meta.receivedBytes = ev.receivedBytes ?? meta.receivedBytes;
-        meta.totalBytes = ev.totalBytes ?? meta.totalBytes;
-
-        if (ev.state === 'canceled') {
-          this.pendingDownloads.delete(ev.guid);
-          return;
-        }
-        if (ev.state === 'completed') {
-          this.pendingDownloads.delete(ev.guid);
-          await this.handleCompletedDownload(ev.guid, meta);
-        }
-      });
-
-      const page = await this.browser.newPage();
-      this.page = page;
-      await page.setViewport({
-        width: this.viewportWidth,
-        height: this.viewportHeight,
+      const page = await this.browser.newPage({
+        viewport: { width: this.viewportWidth, height: this.viewportHeight },
         deviceScaleFactor: 1,
+        acceptDownloads: true,
+      });
+      this.page = page;
+
+      // Playwright owns download lifecycle and persists each file before importing it into M-Disk.
+      page.on('download', async (download) => {
+        const filename = sanitizeDownloadFilename(download.suggestedFilename() || 'download.bin');
+        const targetPath = path.join(
+          this.downloadsDir,
+          `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}-${filename}`,
+        );
+        try {
+          await download.saveAs(targetPath);
+          await this.handleCompletedDownload(targetPath, {
+            url: download.url() || this.currentUrl,
+            suggestedFilename: filename,
+          });
+        } catch (err) {
+          console.error('[Playwright] Download save failed:', err);
+        }
       });
 
       // Bridge Virtual Sound Card (PCM stream, <audio>/<video>, Oscillator fallback, TTS)
@@ -790,7 +759,7 @@ export class CefBrowserController extends EventEmitter {
       );
 
       const virtualHardwareScript = buildVirtualHardwareScript(this.config.permissions);
-      await page.evaluateOnNewDocument(virtualHardwareScript);
+      await page.addInitScript(virtualHardwareScript);
 
       page.on('framenavigated', async (frame) => {
         if (frame === page.mainFrame()) {
@@ -805,7 +774,7 @@ export class CefBrowserController extends EventEmitter {
         }
       });
 
-      const cdp = await page.createCDPSession();
+      const cdp = await page.context().newCDPSession(page);
       this.cdp = cdp;
       await this.applyNetworkProfile(this.config.networkProfile);
       await this.applyPermissions();
@@ -871,7 +840,7 @@ export class CefBrowserController extends EventEmitter {
       const initialTarget = this.currentUrl || 'portal://home';
       await this.navigate(initialTarget, true);
     } catch (err) {
-      console.error('[Puppeteer] Chromium launch failed:', err);
+      console.error('[Playwright] Chromium launch failed:', err);
       this.engineMode = 'cef-native';
       this.lastError = err instanceof Error ? err.message : String(err);
     } finally {
@@ -893,7 +862,7 @@ export class CefBrowserController extends EventEmitter {
         return {
           ok: false,
           error:
-            'Chromium Native binary not found in environment. Operating in Chromium Embedded Framework (CEF Embedded Engine) mode.',
+            'Chromium executable not found. Switch to the embedded fallback or set PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH.',
           state: this.getState(),
         };
       }
@@ -981,11 +950,10 @@ export class CefBrowserController extends EventEmitter {
   private async captureScreenshotFrame(): Promise<void> {
     if (!this.page || this.page.isClosed()) return;
     try {
-      const b64 = await this.page.screenshot({ type: 'jpeg', quality: 76, encoding: 'base64' });
-      if (typeof b64 === 'string') {
-        this.latestFrameBase64 = b64;
-        this.emit('frame', b64);
-      }
+      const image = await this.page.screenshot({ type: 'jpeg', quality: 76 });
+      const b64 = image.toString('base64');
+      this.latestFrameBase64 = b64;
+      this.emit('frame', b64);
     } catch {}
   }
 
@@ -1094,17 +1062,17 @@ export class CefBrowserController extends EventEmitter {
 
   private async runControlChord(keyCode: 'KeyA' | 'KeyC' | 'KeyX' | 'KeyZ' | 'KeyY', withShift = false): Promise<void> {
     if (!this.page || this.page.isClosed()) return;
-    await this.page.keyboard.down('ControlLeft');
+    await this.page.keyboard.down('Control');
     if (withShift) {
-      await this.page.keyboard.down('ShiftLeft');
+      await this.page.keyboard.down('Shift');
     }
     try {
-      await this.page.keyboard.press(keyCode);
+      await this.page.keyboard.press(keyCode.replace(/^Key/, ''));
     } finally {
       if (withShift) {
-        await this.page.keyboard.up('ShiftLeft').catch(() => {});
+        await this.page.keyboard.up('Shift').catch(() => {});
       }
-      await this.page.keyboard.up('ControlLeft').catch(() => {});
+      await this.page.keyboard.up('Control').catch(() => {});
     }
   }
 
@@ -1376,5 +1344,8 @@ export class CefBrowserController extends EventEmitter {
   }
 }
 
-export const ChromiumPuppeteerController = CefBrowserController;
-export type ChromiumPuppeteerController = CefBrowserController;
+export const ChromiumPlaywrightController = PlaywrightBrowserController;
+export type ChromiumPlaywrightController = PlaywrightBrowserController;
+
+// Backward-compatible class alias for existing CEF mode tests and integrations.
+export { PlaywrightBrowserController as CefBrowserController };

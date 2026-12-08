@@ -260,7 +260,7 @@ test('Emulator display classifies 2D cursor hover states and maps Ubuntu Yaru We
   assert.ok(grid.gridStrength > yaru.gridStrength);
 });
 
-test('Chromium Puppeteer browserConfig builds Fast 4G, audio, HW/GPU acceleration flags and validates URLs', () => {
+test('Chromium Playwright browserConfig builds Fast 4G, audio, HW/GPU acceleration flags and validates URLs', () => {
   assert.equal(BROWSER_NETWORK_PROFILES['fast-4g'].latency, 20);
   assert.equal(BROWSER_NETWORK_PROFILES['fast-4g'].downloadThroughput, 524288);
 
@@ -412,7 +412,7 @@ test('Mandarin Browser keyboard shortcuts and static HTML fallback detector clas
   assert.equal(isJsonResponse(new Headers({ 'content-type': 'application/json; charset=utf-8' })), true);
 });
 
-test('PCM audio encoder/decoder and frequency estimator handle Puppeteer VM audio chunks', () => {
+test('PCM audio encoder/decoder and frequency estimator handle Playwright VM audio chunks', () => {
   const sr = 22050;
   const samples = new Float32Array(2048);
   for (let i = 0; i < samples.length; i++) {
@@ -509,9 +509,9 @@ test('Chromium Embedded Framework (CEF) file import decodes M-Disk text/binary e
 });
 
 test('Chromium Embedded Framework (CEF) controller detects runtime binary and initializes graceful dual-engine state', async () => {
-  const { CefBrowserController } = await import('../../server/puppeteerBrowser');
+  const { CefBrowserController } = await import('../../server/playwrightBrowser');
   const detectedPath = CefBrowserController.detectChromiumExecutable();
-  // Either found in /ms-playwright or falls back cleanly
+  // Finds a system Chromium or Playwright-managed Chromium, or falls back cleanly
   assert.ok(detectedPath === null || typeof detectedPath === 'string');
 
   const controller = new CefBrowserController();

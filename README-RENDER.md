@@ -13,7 +13,7 @@
 
 - The server binds to `0.0.0.0` and reads `PORT` from Render.
 - `/api/health` is the health check endpoint.
-- Chromium is installed at `/usr/bin/chromium`; Puppeteer uses `PUPPETEER_EXECUTABLE_PATH`.
+- Chromium is installed at `/usr/bin/chromium`; Playwright uses `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH`.
 - Manduck snapshot JSON and browser upload/download working files are stored under `MANDUCK_DATA_DIR`.
 - `GEMINI_API_KEY` is optional unless you use a feature that calls Gemini. Add it under Render → Environment as a secret; never commit it.
 - The browser is headless in hosted environments. Websites that block automation, require interactive CAPTCHA, or deny embedding/navigation may not work as expected.

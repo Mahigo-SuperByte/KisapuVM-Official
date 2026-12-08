@@ -1,4 +1,4 @@
-// Real-time Int16 PCM encoder/decoder & telemetry for Puppeteer VM -> YuzAUD audio streaming
+// Real-time Int16 PCM encoder/decoder & telemetry for Playwright VM -> YuzAUD audio streaming
 
 const BASE64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 

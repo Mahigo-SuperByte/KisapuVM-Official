@@ -97,7 +97,7 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(bin);
 }
 
-type BrowserRuntimeMode = 'connecting' | 'puppeteer';
+type BrowserRuntimeMode = 'connecting' | 'playwright';
 
 const INITIAL_STATE: BrowserStatePayload = {
   connected: false,
@@ -190,7 +190,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
     const requestedUrl = targetUrl || initialUrl || 'https://www.bing.com';
     setRuntimeMode('connecting');
     setFrameB64(null);
-    setLocalError(backendError || 'The Puppeteer Chromium backend is unavailable. This browser does not use iframes; check that the Render service has Chromium installed and the browser backend started successfully.');
+    setLocalError(backendError || 'The Playwright Chromium backend is unavailable. This browser does not use iframes; check that the Render service has Chromium installed and the browser backend started successfully.');
     setBrowserState((prev) => ({
       ...prev,
       connected: false,
@@ -199,7 +199,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       isLoading: false,
       url: requestedUrl,
       title: 'Chromium backend unavailable',
-      error: backendError || 'Puppeteer Chromium could not start.',
+      error: backendError || 'Playwright Chromium could not start.',
     }));
     if (!editingAddressRef.current) setAddressInput(requestedUrl);
   }, [initialUrl]);
@@ -214,10 +214,10 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       },
     );
     if (!res.ok || res.isStaticFallback || !res.data?.ok) {
-      setLocalError(res.data?.error || 'Puppeteer Chromium could not start. Check the Render Chromium installation.');
+      setLocalError(res.data?.error || 'Playwright Chromium could not start. Check the Render Chromium installation.');
       return;
     }
-    setRuntimeMode('puppeteer');
+    setRuntimeMode('playwright');
     setLocalError(null);
     if (res.data.state) setBrowserState(res.data.state);
   }, []);
@@ -242,7 +242,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
         return;
       }
 
-      setRuntimeMode('puppeteer');
+      setRuntimeMode('playwright');
       setBrowserState(probe.data);
       if (!editingAddressRef.current) {
         setAddressInput(probe.data.url);
@@ -349,7 +349,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
 
       es.onerror = () => {
         if (!cancelled && es?.readyState === EventSource.CLOSED) {
-          setLocalError('Puppeteer Chromium connection was interrupted. Reload the browser to reconnect.');
+          setLocalError('Playwright Chromium connection was interrupted. Reload the browser to reconnect.');
         }
       };
     };
@@ -386,7 +386,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
   );
 
   useEffect(() => {
-    if (initialUrl && initialUrl.trim() && runtimeMode === 'puppeteer') {
+    if (initialUrl && initialUrl.trim() && runtimeMode === 'playwright') {
       void navigateTo(initialUrl);
     }
   }, [initialUrl, navigateTo, runtimeMode]);
@@ -490,7 +490,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
         },
       );
       if (!res.ok || !res.data?.ok) {
-        setImportError(res.data?.error || res.error || 'Failed to import file into Puppeteer VM.');
+        setImportError(res.data?.error || res.error || 'Failed to import file into Playwright VM.');
         return;
       }
       apuRef.current.playDiskSeek();
@@ -551,7 +551,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
     setFileChooser(null);
     setSelectedMDiskPaths([]);
     setImportError(null);
-    if (reqId && runtimeMode === 'puppeteer' && !reqId.startsWith('static_fc_')) {
+    if (reqId && runtimeMode === 'playwright' && !reqId.startsWith('static_fc_')) {
       await safeFetchJson('/api/browser/file-import', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -706,7 +706,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       return;
     }
 
-    if (action.kind === 'cef-shortcut' || action.kind === 'puppeteer-shortcut') {
+    if (action.kind === 'cef-shortcut' || action.kind === 'playwright-shortcut') {
       e.preventDefault();
       e.stopPropagation();
       if (action.shortcut === 'copy' || action.shortcut === 'cut') {
@@ -733,7 +733,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       action.kind === 'back' ||
       action.kind === 'forward' ||
       action.kind === 'cef-shortcut' ||
-      action.kind === 'puppeteer-shortcut' ||
+      action.kind === 'playwright-shortcut' ||
       action.kind === 'paste' ||
       action.kind === 'ignore'
     ) {
@@ -752,7 +752,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
 
   const handleViewportKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const action = classifyBrowserKeyEvent(e);
-    if (action.kind !== 'cef-key' && action.kind !== 'puppeteer-key') return;
+    if (action.kind !== 'cef-key' && action.kind !== 'playwright-key') return;
     void sendInput({ type: 'keyup', key: action.key });
   };
 
@@ -932,10 +932,10 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
           <button
             type="button"
             onClick={() => void toggleEngineMode()}
-            aria-label="Restart Puppeteer Chromium"
-            title="Reconnect the server-side Puppeteer Chromium browser"
+            aria-label="Restart Playwright Chromium"
+            title="Reconnect the server-side Playwright Chromium browser"
             className={`h-7 px-2 rounded-md text-[11px] font-medium inline-flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              runtimeMode === 'puppeteer'
+              runtimeMode === 'playwright'
                 ? 'bg-[#1C2833] border-[#3498DB]/50 text-[#5DADE2] hover:bg-[#213140]'
                 : 'bg-[#2A2318] border-[#E95420]/50 text-[#F68E68] hover:bg-[#342C20]'
             }`}
@@ -1462,7 +1462,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
                     Pick a file from your computer&apos;s System File Manager
                   </div>
                   <p className="text-[11px] text-stone-400">
-                    Selected files are transferred securely into the Puppeteer Chromium page input (up to 5 MB each).
+                    Selected files are transferred securely into the Playwright Chromium page input (up to 5 MB each).
                   </p>
                   <button
                     type="button"
@@ -1509,7 +1509,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
         </div>
       )}
 
-      {/* Browser viewport is streamed from the server-side Puppeteer Chromium process. No iframe fallback. */}
+      {/* Browser viewport is streamed from the server-side Playwright Chromium process. No iframe fallback. */}
         <div className="flex-1 min-h-0 flex bg-[#141416] overflow-hidden">
           <div
             ref={viewportRef}
@@ -1517,7 +1517,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
             aria-label="Mandarin Browser viewport"
             data-testid="chromium-browser-viewport"
             data-chromium-connected={browserState.connected ? 'true' : 'false'}
-            data-browser-runtime="puppeteer"
+            data-browser-runtime="playwright"
             data-network-profile={browserState.config.networkProfile}
             data-hw-accel={browserState.config.hardwareAcceleration ? 'true' : 'false'}
             data-gpu-accel={browserState.config.graphicsAcceleration ? 'true' : 'false'}
@@ -1559,7 +1559,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
             ) : (
               <div className="text-xs text-stone-400">
                 {browserState.launching
-                  ? 'Launching server-side Puppeteer Chromium...'
+                  ? 'Launching server-side Playwright Chromium...'
                   : 'Waiting for Mandarin Browser frame...'}
               </div>
             )}
@@ -1606,7 +1606,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       <div className="px-3 py-1 bg-[#18181B] border-t border-white/10 flex items-center justify-between text-[11px] text-stone-400">
         <span className="truncate">{browserState.title || browserState.url}</span>
         <span className="whitespace-nowrap shrink-0">
-          Mandarin Browser (Puppeteer Chromium) ·{' '}
+          Mandarin Browser (Playwright Chromium) ·{' '}
           {BROWSER_NETWORK_PROFILES[browserState.config.networkProfile].label} · Ctrl+L/R/A/C/X/V/Z/Y
         </span>
       </div>

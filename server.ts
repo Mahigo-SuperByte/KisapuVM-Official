@@ -4,11 +4,11 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import {
-  ChromiumPuppeteerController,
+  ChromiumPlaywrightController,
   type BrowserAudioEvent,
   type BrowserPermissionPromptEvent,
   type BrowserStateSnapshot,
-} from './server/puppeteerBrowser';
+} from './server/playwrightBrowser';
 import { CITRUS_RUNNER_HTML, PORTAL_HOME_HTML, WEBGL_ORBIT_HTML } from './server/portalPages';
 import type { BrowserNetworkProfileId } from './src/vm/browserConfig';
 import {
@@ -78,14 +78,14 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '10mb' }));
 
-  const browserController = new ChromiumPuppeteerController(PORT);
+  const browserController = new ChromiumPlaywrightController(PORT);
   const benchBuffer = Buffer.alloc(128 * 1024, 0x6d);
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok', service: 'manduck-tottorial-cloud' });
   });
 
-  // Built-in interactive portal & WebGL/Canvas arcade pages for Chromium Puppeteer
+  // Built-in interactive portal & WebGL/Canvas arcade pages for Chromium Playwright
   app.get('/portal', (_req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(PORTAL_HOME_HTML);
@@ -112,7 +112,7 @@ async function startServer() {
       'MosambiOS 2.4 LTS — Mandarin Browser System Report',
       'Architecture: Kisapu x86-KS + SClemel 3.8-wasm',
       'Audio Pipeline: YuzAUD Virtual PCM Sound Card (22.05kHz / 44.1kHz)',
-      'Saved automatically by Puppeteer VM Download Detector -> M-Disk /home/citruser/Downloads',
+      'Saved automatically by Playwright VM Download Detector -> M-Disk /home/citruser/Downloads',
       `Timestamp: ${new Date().toISOString()}`,
     ].join('\n');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -121,7 +121,7 @@ async function startServer() {
     res.send(content);
   });
 
-  // Chromium Embedded Framework (CEF) Browser endpoints
+  // Playwright Chromium browser endpoints
   app.get('/api/browser/state', async (_req, res) => {
     await browserController.ensureStarted();
     res.json(browserController.getState());

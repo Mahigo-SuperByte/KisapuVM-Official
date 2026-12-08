@@ -1,5 +1,5 @@
 // YuzAUD (UzAud) — Custom 4-Channel Audio Processing Unit (APU) for Kisapu VM & MosambiOS
-// Supports real Web Audio API synthesis + live PCM streaming from Chromium Puppeteer VM.
+// Supports real Web Audio API synthesis + live PCM streaming from Chromium Playwright VM.
 
 import { decodeBase64PcmToFloat32, estimatePcmStats } from './pcmAudio';
 

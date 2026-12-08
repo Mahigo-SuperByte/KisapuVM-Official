@@ -10,8 +10,8 @@ export type BrowserShortcutAction =
   | { kind: 'paste' }
   | { kind: 'cef-shortcut'; shortcut: BrowserShortcutCommand }
   | { kind: 'cef-key'; key: string }
-  | { kind: 'puppeteer-shortcut'; shortcut: BrowserShortcutCommand }
-  | { kind: 'puppeteer-key'; key: string }
+  | { kind: 'playwright-shortcut'; shortcut: BrowserShortcutCommand }
+  | { kind: 'playwright-key'; key: string }
   | { kind: 'ignore' };
 
 export interface BrowserKeyLike {

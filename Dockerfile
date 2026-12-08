@@ -1,11 +1,12 @@
 FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production \
-    PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
+    PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
+    PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/chromium \
     CHROME_PATH=/usr/bin/chromium \
     MANDUCK_DATA_DIR=/var/data
 
-# Chromium is required by puppeteer-core; install its runtime libraries and fonts.
+# Chromium is required by Playwright; install its runtime libraries and fonts.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     chromium \
     ca-certificates \
