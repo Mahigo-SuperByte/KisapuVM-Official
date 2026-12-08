@@ -50,11 +50,6 @@ import {
 } from '../../vm/browserCapabilities';
 import { classifyBrowserKeyEvent } from '../../vm/browserShortcuts';
 import { safeFetchJson } from '../../vm/staticRuntime';
-import {
-  CITRUS_RUNNER_HTML,
-  PORTAL_HOME_HTML,
-  WEBGL_ORBIT_HTML,
-} from '../../vm/portalTemplates';
 
 export type CefEngineMode = 'cef-native' | 'cef-embedded';
 
@@ -102,12 +97,7 @@ function arrayBufferToBase64(buf: ArrayBuffer): string {
   return btoa(bin);
 }
 
-type BrowserRuntimeMode =
-  | 'connecting'
-  | 'cef-native'
-  | 'cef-embedded'
-  | 'puppeteer'
-  | 'static-webview';
+type BrowserRuntimeMode = 'connecting' | 'puppeteer';
 
 const INITIAL_STATE: BrowserStatePayload = {
   connected: false,
@@ -130,19 +120,6 @@ const INITIAL_STATE: BrowserStatePayload = {
   error: null,
 };
 
-function getStaticPortalHtml(displayUrl: string): { html: string; title: string } | null {
-  if (displayUrl === 'portal://home') {
-    return { html: PORTAL_HOME_HTML, title: 'Mandarin Browser Portal' };
-  }
-  if (displayUrl === 'portal://games/citrus-runner') {
-    return { html: CITRUS_RUNNER_HTML, title: 'Citrus Runner 2D — Mosambi Arcade' };
-  }
-  if (displayUrl === 'portal://games/webgl-orbit') {
-    return { html: WEBGL_ORBIT_HTML, title: 'WebGL Orbit — Mosambi Arcade' };
-  }
-  return null;
-}
-
 export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
   apu,
   mdisk,
@@ -158,7 +135,6 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
   const [addressInput, setAddressInput] = useState(initialUrl || 'portal://home');
   const [editingAddress, setEditingAddress] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
-  const [staticReloadNonce, setStaticReloadNonce] = useState(0);
 
   const [permissionsOpen, setPermissionsOpen] = useState(false);
   const [downloadsOpen, setDownloadsOpen] = useState(false);
@@ -174,14 +150,8 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
   const [importingFiles, setImportingFiles] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
 
-  const staticHistoryRef = useRef<{ stack: string[]; index: number }>({
-    stack: [initialUrl || 'portal://home'],
-    index: 0,
-  });
-
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const addressInputRef = useRef<HTMLInputElement | null>(null);
-  const staticIframeRef = useRef<HTMLIFrameElement | null>(null);
   const systemImportInputRef = useRef<HTMLInputElement | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
   const internalClipboardRef = useRef<string>('');
@@ -216,45 +186,25 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
     setRecentDownloadBanner(finalRecord);
   }, []);
 
-  const activateStaticMode = useCallback((targetUrl?: string) => {
-    const startUrl =
-      targetUrl || staticHistoryRef.current.stack[staticHistoryRef.current.index] || 'portal://home';
-    const norm = normalizeBrowserUrl(startUrl, 'https://www.bing.com');
-    const resolved = norm.ok ? norm.displayUrl : 'portal://home';
-    const portal = getStaticPortalHtml(resolved);
-    setRuntimeMode('cef-embedded');
-    setLocalError(null);
+  const showBackendUnavailable = useCallback((targetUrl?: string, backendError?: string | null) => {
+    const requestedUrl = targetUrl || initialUrl || 'https://www.bing.com';
+    setRuntimeMode('connecting');
+    setFrameB64(null);
+    setLocalError(backendError || 'The Puppeteer Chromium backend is unavailable. This browser does not use iframes; check that the Render service has Chromium installed and the browser backend started successfully.');
     setBrowserState((prev) => ({
       ...prev,
-      connected: true,
-      engine: 'cef-embedded',
+      connected: false,
+      engine: 'cef-native',
       launching: false,
       isLoading: false,
-      url: resolved,
-      title: portal ? portal.title : resolved,
-      canGoBack: staticHistoryRef.current.index > 0,
-      canGoForward: staticHistoryRef.current.index < staticHistoryRef.current.stack.length - 1,
-      error: null,
+      url: requestedUrl,
+      title: 'Chromium backend unavailable',
+      error: backendError || 'Puppeteer Chromium could not start.',
     }));
-    if (!editingAddressRef.current) {
-      setAddressInput(resolved);
-    }
-  }, []);
+    if (!editingAddressRef.current) setAddressInput(requestedUrl);
+  }, [initialUrl]);
 
   const toggleEngineMode = useCallback(async () => {
-    const isCurrentlyNative = runtimeMode === 'cef-native' || runtimeMode === 'puppeteer';
-    const nextTarget: CefEngineMode = isCurrentlyNative ? 'cef-embedded' : 'cef-native';
-
-    if (nextTarget === 'cef-embedded') {
-      activateStaticMode(browserState.url);
-      void safeFetchJson('/api/browser/engine', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ engine: 'cef-embedded' }),
-      });
-      return;
-    }
-
     const res = await safeFetchJson<{ ok?: boolean; error?: string; state?: BrowserStatePayload }>(
       '/api/browser/engine',
       {
@@ -264,18 +214,13 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       },
     );
     if (!res.ok || res.isStaticFallback || !res.data?.ok) {
-      setLocalError(
-        res.data?.error ||
-          'Chromium Native binary not found. Running in Chromium Embedded Framework (CEF Embedded Engine) mode.',
-      );
-      setTimeout(() => setLocalError(null), 5000);
+      setLocalError(res.data?.error || 'Puppeteer Chromium could not start. Check the Render Chromium installation.');
       return;
     }
-    setRuntimeMode('cef-native');
-    if (res.data?.state) {
-      setBrowserState(res.data.state);
-    }
-  }, [activateStaticMode, browserState.url, runtimeMode]);
+    setRuntimeMode('puppeteer');
+    setLocalError(null);
+    if (res.data.state) setBrowserState(res.data.state);
+  }, []);
 
   // Probe backend JSON availability & connect live SSE screencast + WebAudio + Download/Permissions bridge
   useEffect(() => {
@@ -287,17 +232,17 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       if (cancelled) return;
 
       if (!probe.ok || probe.isStaticFallback || !probe.data) {
-        activateStaticMode(initialUrl);
+        showBackendUnavailable(initialUrl);
         return;
       }
 
       if (probe.data.engine === 'cef-embedded' || !probe.data.connected) {
-        activateStaticMode(probe.data.url || initialUrl);
         setBrowserState(probe.data);
+        showBackendUnavailable(probe.data.url || initialUrl, probe.data.error);
         return;
       }
 
-      setRuntimeMode('cef-native');
+      setRuntimeMode('puppeteer');
       setBrowserState(probe.data);
       if (!editingAddressRef.current) {
         setAddressInput(probe.data.url);
@@ -404,7 +349,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
 
       es.onerror = () => {
         if (!cancelled && es?.readyState === EventSource.CLOSED) {
-          activateStaticMode();
+          setLocalError('Puppeteer Chromium connection was interrupted. Reload the browser to reconnect.');
         }
       };
     };
@@ -415,52 +360,19 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       cancelled = true;
       es?.close();
     };
-  }, [activateStaticMode, initialUrl, recordIncomingDownload]);
-
-  const navigateStatic = useCallback((rawUrl: string, skipHistoryPush = false) => {
-    const norm = normalizeBrowserUrl(rawUrl, 'https://www.bing.com');
-    if (!norm.ok) {
-      setLocalError(norm.error);
-      return;
-    }
-    const displayUrl = norm.displayUrl;
-    if (!skipHistoryPush) {
-      const hist = staticHistoryRef.current;
-      hist.stack = [...hist.stack.slice(0, hist.index + 1), displayUrl];
-      hist.index = hist.stack.length - 1;
-    }
-    const portal = getStaticPortalHtml(displayUrl);
-    setLocalError(null);
-    setBrowserState((prev) => ({
-      ...prev,
-      connected: true,
-      launching: false,
-      isLoading: false,
-      url: displayUrl,
-      title: portal ? portal.title : displayUrl,
-      canGoBack: staticHistoryRef.current.index > 0,
-      canGoForward: staticHistoryRef.current.index < staticHistoryRef.current.stack.length - 1,
-      error: null,
-    }));
-    setAddressInput(displayUrl);
-    setStaticReloadNonce((n) => n + 1);
-  }, []);
+  }, [showBackendUnavailable, initialUrl, recordIncomingDownload]);
 
   const navigateTo = useCallback(
     async (rawUrl: string) => {
       apuRef.current.unlockAudio();
       setLocalError(null);
-      if (runtimeMode === 'static-webview') {
-        navigateStatic(rawUrl);
-        return;
-      }
       const res = await safeFetchJson<BrowserStatePayload>('/api/browser/navigate', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ url: rawUrl }),
       });
       if (res.isStaticFallback) {
-        activateStaticMode(rawUrl);
+        showBackendUnavailable(rawUrl);
         return;
       }
       if (!res.ok || !res.data) {
@@ -470,57 +382,8 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       setBrowserState(res.data);
       setAddressInput(res.data.url);
     },
-    [activateStaticMode, navigateStatic, runtimeMode],
+    [showBackendUnavailable, runtimeMode],
   );
-
-  // Receive portal:// links, audio events, and downloads from Static WebView iframe
-  useEffect(() => {
-    const onMessage = (evt: MessageEvent) => {
-      if (!evt.data || typeof evt.data !== 'object') return;
-      if (evt.data.type === 'mandarin-navigate' && typeof evt.data.url === 'string') {
-        void navigateTo(evt.data.url);
-        return;
-      }
-      if (evt.data.type === 'mandarin-audio' && audioEnabledRef.current) {
-        apuRef.current.unlockAudio();
-        const freq = typeof evt.data.freq === 'number' ? evt.data.freq : 523.25;
-        const durationMs = typeof evt.data.durationMs === 'number' ? evt.data.durationMs : 160;
-        const label = typeof evt.data.label === 'string' ? evt.data.label : 'WebView Audio';
-        apuRef.current.playTone(2, freq, durationMs, label);
-        return;
-      }
-      if (evt.data.type === 'mandarin-download' && typeof evt.data.filename === 'string') {
-        const cleanName = sanitizeDownloadFilename(evt.data.filename);
-        const content = typeof evt.data.content === 'string' ? evt.data.content : '';
-        recordIncomingDownload({
-          id: `dl_static_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
-          filename: cleanName,
-          diskPath: buildDownloadDiskPath(cleanName),
-          url: typeof evt.data.url === 'string' ? evt.data.url : 'portal://download',
-          mimeType: typeof evt.data.mimeType === 'string' ? evt.data.mimeType : 'text/plain',
-          byteSize: content.length,
-          createdAt: new Date().toISOString(),
-          status: 'completed',
-          content,
-          isBinary: false,
-        });
-        return;
-      }
-      if (evt.data.type === 'mandarin-request-mdisk-import') {
-        setSelectedMDiskPaths([]);
-        setImportError(null);
-        setImportSourceTab(mdisk ? 'mdisk' : 'system');
-        setFileChooser({
-          id: `static_fc_${Date.now().toString(36)}`,
-          url: browserState.url,
-          multiple: Boolean(evt.data.multiple),
-          accept: typeof evt.data.accept === 'string' ? evt.data.accept : '*/*',
-        });
-      }
-    };
-    window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, [browserState.url, mdisk, navigateTo, recordIncomingDownload]);
 
   useEffect(() => {
     if (initialUrl && initialUrl.trim() && runtimeMode === 'puppeteer') {
@@ -532,19 +395,6 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
     async (action: 'back' | 'forward' | 'reload' | 'stop') => {
       apuRef.current.unlockAudio();
       setLocalError(null);
-      if (runtimeMode === 'static-webview') {
-        const hist = staticHistoryRef.current;
-        if (action === 'back' && hist.index > 0) {
-          hist.index--;
-          navigateStatic(hist.stack[hist.index], true);
-        } else if (action === 'forward' && hist.index < hist.stack.length - 1) {
-          hist.index++;
-          navigateStatic(hist.stack[hist.index], true);
-        } else if (action === 'reload') {
-          setStaticReloadNonce((n) => n + 1);
-        }
-        return;
-      }
 
       const res = await safeFetchJson<BrowserStatePayload>('/api/browser/action', {
         method: 'POST',
@@ -552,7 +402,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
         body: JSON.stringify({ action }),
       });
       if (res.isStaticFallback) {
-        activateStaticMode();
+        showBackendUnavailable();
         return;
       }
       if (res.ok && res.data) {
@@ -560,7 +410,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
         setAddressInput(res.data.url);
       }
     },
-    [activateStaticMode, navigateStatic, runtimeMode],
+    [showBackendUnavailable, runtimeMode],
   );
 
   const updateEngineConfig = async (
@@ -585,17 +435,6 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
     if (patch.audioEnabled !== undefined) fullPatch.audioEnabled = patch.audioEnabled;
     if (patch.permissions !== undefined) fullPatch.permissions = mergedPerms;
 
-    if (runtimeMode === 'static-webview') {
-      setBrowserState((prev) => ({
-        ...prev,
-        config: {
-          ...prev.config,
-          ...fullPatch,
-          permissions: mergedPerms,
-        },
-      }));
-      return;
-    }
 
     const res = await safeFetchJson<BrowserStatePayload>('/api/browser/config', {
       method: 'POST',
@@ -634,24 +473,6 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
     apuRef.current.unlockAudio();
 
     try {
-      if (runtimeMode === 'static-webview' || fileChooser.id.startsWith('static_fc_')) {
-        staticIframeRef.current?.contentWindow?.postMessage(
-          {
-            type: 'mandarin-mdisk-file-selected',
-            files: payloads.map((p) => ({
-              name: p.name,
-              byteSize: p.byteSize ?? 0,
-              previewText: p.previewText ?? p.textContent ?? '',
-            })),
-          },
-          '*',
-        );
-        apuRef.current.playDiskSeek();
-        setFileChooser(null);
-        setSelectedMDiskPaths([]);
-        return;
-      }
-
       const res = await safeFetchJson<{ ok?: boolean; error?: string; filenames?: string[] }>(
         '/api/browser/file-import',
         {
@@ -741,7 +562,6 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
 
   const sendInput = useCallback(
     (payload: Record<string, unknown>): Promise<{ copiedText?: string } | null> => {
-      if (runtimeMode === 'static-webview') return Promise.resolve(null);
       const execute = async (): Promise<{ copiedText?: string } | null> => {
         const res = await safeFetchJson<{ state?: BrowserStatePayload; copiedText?: string }>(
           '/api/browser/input',
@@ -804,16 +624,13 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
     const el = viewportRef.current;
     if (!el) return;
     const preventScroll = (ev: WheelEvent) => {
-      if (runtimeMode !== 'static-webview') {
-        ev.preventDefault();
-      }
+      ev.preventDefault();
     };
     el.addEventListener('wheel', preventScroll, { passive: false });
     return () => el.removeEventListener('wheel', preventScroll);
   }, [runtimeMode]);
 
   const handleViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (runtimeMode === 'static-webview') return;
     pendingWheelRef.current.dx += e.deltaX;
     pendingWheelRef.current.dy += e.deltaY;
     const now = performance.now();
@@ -885,8 +702,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
       return;
     }
 
-    const isEmbedded = runtimeMode === 'cef-embedded' || runtimeMode === 'static-webview';
-    if (isTypingInAddress || isEmbedded) {
+      if (isTypingInAddress) {
       return;
     }
 
@@ -944,22 +760,11 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
   const allowedCount = BROWSER_PERMISSION_ITEMS.filter((p) => perms[p.key] === 'allow').length;
   const maxScroll = Math.max(1, browserState.scrollHeight - browserState.viewportHeight);
   const canScroll = browserState.scrollHeight > browserState.viewportHeight + 10;
-  const isEmbedded = runtimeMode === 'cef-embedded' || runtimeMode === 'static-webview';
   const displayError =
     localError ||
     (browserState.error && !browserState.error.includes('Chromium binary not found')
       ? browserState.error
       : null);
-  const staticPortal = isEmbedded ? getStaticPortalHtml(browserState.url) : null;
-
-  const staticIframeAllow = [
-    perms.microphone === 'allow' ? 'microphone' : '',
-    perms.camera === 'allow' ? 'camera' : '',
-    perms.geolocation === 'allow' ? 'geolocation' : '',
-    perms.clipboard === 'allow' ? 'clipboard-read; clipboard-write' : '',
-  ]
-    .filter(Boolean)
-    .join('; ');
 
   return (
     <div
@@ -1127,40 +932,18 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
           <button
             type="button"
             onClick={() => void toggleEngineMode()}
-            aria-label="Toggle Chromium Embedded Framework Engine"
-            title={`Mandarin Browser is running on Chromium Embedded Framework (${
-              (runtimeMode === 'cef-native' || runtimeMode === 'puppeteer')
-                ? 'CEF Native CDP Engine'
-                : 'CEF Embedded Web Engine'
-            }). Click to switch.`}
+            aria-label="Restart Puppeteer Chromium"
+            title="Reconnect the server-side Puppeteer Chromium browser"
             className={`h-7 px-2 rounded-md text-[11px] font-medium inline-flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              (runtimeMode === 'cef-native' || runtimeMode === 'puppeteer')
+              runtimeMode === 'puppeteer'
                 ? 'bg-[#1C2833] border-[#3498DB]/50 text-[#5DADE2] hover:bg-[#213140]'
                 : 'bg-[#2A2318] border-[#E95420]/50 text-[#F68E68] hover:bg-[#342C20]'
             }`}
           >
             <Cpu className="w-3 h-3" />
-            <span>{(runtimeMode === 'cef-native' || runtimeMode === 'puppeteer') ? 'CEF Native' : 'CEF Embedded'}</span>
+            <span>Chromium</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => void toggleEngineMode()}
-            aria-label="Toggle Chromium Embedded Framework Engine"
-            title={`Mandarin Browser is running on Chromium Embedded Framework (${
-              (runtimeMode === 'cef-native' || runtimeMode === 'puppeteer')
-                ? 'CEF Native CDP Engine'
-                : 'CEF Embedded Web Engine'
-            }). Click to switch.`}
-            className={`h-7 px-2 rounded-md text-[11px] font-medium inline-flex items-center gap-1 border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-              (runtimeMode === 'cef-native' || runtimeMode === 'puppeteer')
-                ? 'bg-[#1C2833] border-[#3498DB]/50 text-[#5DADE2] hover:bg-[#213140]'
-                : 'bg-[#2A2318] border-[#E95420]/50 text-[#F68E68] hover:bg-[#342C20]'
-            }`}
-          >
-            <Cpu className="w-3 h-3" />
-            <span>{(runtimeMode === 'cef-native' || runtimeMode === 'puppeteer') ? 'CEF Native' : 'CEF Embedded'}</span>
-          </button>
 
           <button
             type="button"
@@ -1726,43 +1509,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
         </div>
       )}
 
-      {/* Mandarin Browser Viewport: Live CEF Screencast OR CEF Embedded Engine */}
-      {isEmbedded ? (
-        <div
-          data-testid="chromium-browser-viewport"
-          data-chromium-connected="true"
-          data-browser-runtime="cef-embedded"
-          className="flex-1 min-h-0 flex flex-col bg-[#121215] overflow-hidden"
-        >
-          {browserState.config.networkProfile === 'offline' ? (
-            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-2">
-              <div className="text-sm font-semibold text-white">Mandarin Browser is Offline</div>
-              <p className="text-xs text-stone-400">
-                Switch the network speed profile from Offline to Fast 4G or Unthrottled to reconnect.
-              </p>
-            </div>
-          ) : staticPortal ? (
-            <iframe
-              key={`${browserState.url}-${staticReloadNonce}`}
-              ref={staticIframeRef}
-              title={staticPortal.title}
-              srcDoc={staticPortal.html}
-              allow={staticIframeAllow}
-              className="w-full flex-1 border-0 bg-[#141418]"
-            />
-          ) : (
-            <iframe
-              key={`${browserState.url}-${staticReloadNonce}`}
-              ref={staticIframeRef}
-              title={browserState.title || browserState.url}
-              src={browserState.url}
-              allow={staticIframeAllow}
-              className="w-full flex-1 border-0 bg-white"
-              sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-downloads"
-            />
-          )}
-        </div>
-      ) : (
+      {/* Browser viewport is streamed from the server-side Puppeteer Chromium process. No iframe fallback. */}
         <div className="flex-1 min-h-0 flex bg-[#141416] overflow-hidden">
           <div
             ref={viewportRef}
@@ -1770,7 +1517,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
             aria-label="Mandarin Browser viewport"
             data-testid="chromium-browser-viewport"
             data-chromium-connected={browserState.connected ? 'true' : 'false'}
-            data-browser-runtime="cef-native"
+            data-browser-runtime="puppeteer"
             data-network-profile={browserState.config.networkProfile}
             data-hw-accel={browserState.config.hardwareAcceleration ? 'true' : 'false'}
             data-gpu-accel={browserState.config.graphicsAcceleration ? 'true' : 'false'}
@@ -1812,7 +1559,7 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
             ) : (
               <div className="text-xs text-stone-400">
                 {browserState.launching
-                  ? 'Launching Mandarin Browser (Chromium Embedded Framework CEF)...'
+                  ? 'Launching server-side Puppeteer Chromium...'
                   : 'Waiting for Mandarin Browser frame...'}
               </div>
             )}
@@ -1855,13 +1602,11 @@ export const ChromiumBrowserApp: React.FC<ChromiumBrowserAppProps> = ({
             </button>
           </div>
         </div>
-      )}
-
       {/* Quiet Unboxed Footer Status Line */}
       <div className="px-3 py-1 bg-[#18181B] border-t border-white/10 flex items-center justify-between text-[11px] text-stone-400">
         <span className="truncate">{browserState.title || browserState.url}</span>
         <span className="whitespace-nowrap shrink-0">
-          Mandarin Browser (CEF {isEmbedded ? 'Embedded Engine' : 'Native Engine'}) ·{' '}
+          Mandarin Browser (Puppeteer Chromium) ·{' '}
           {BROWSER_NETWORK_PROFILES[browserState.config.networkProfile].label} · Ctrl+L/R/A/C/X/V/Z/Y
         </span>
       </div>

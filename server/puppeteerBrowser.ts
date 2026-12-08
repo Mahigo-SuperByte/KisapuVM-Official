@@ -483,7 +483,7 @@ export class CefBrowserController extends EventEmitter {
     super();
     this.portalOrigin = `http://127.0.0.1:${port}`;
     this.executablePath = CefBrowserController.detectChromiumExecutable();
-    this.engineMode = this.executablePath ? 'cef-native' : 'cef-embedded';
+    this.engineMode = 'cef-native';
   }
 
   private static findExecutableInDir(dir: string, targets: string[], depth = 0): string | null {
@@ -672,10 +672,9 @@ export class CefBrowserController extends EventEmitter {
       const exe = this.detectChromiumExecutable();
       this.executablePath = exe;
       if (!exe) {
-        // CEF Embedded fallback when no native binary is present in the environment
-        this.engineMode = 'cef-embedded';
+        this.engineMode = 'cef-native';
         this.launching = false;
-        this.lastError = null;
+        this.lastError = 'Chromium executable not found. Install Chromium or set PUPPETEER_EXECUTABLE_PATH.';
         this.emit('state', this.getState());
         return;
       }
@@ -872,9 +871,9 @@ export class CefBrowserController extends EventEmitter {
       const initialTarget = this.currentUrl || 'portal://home';
       await this.navigate(initialTarget, true);
     } catch (err) {
-      console.warn('[CEF] Native Chromium host launch failed, falling back to CEF Embedded Web Engine:', err);
-      this.engineMode = 'cef-embedded';
-      this.lastError = null;
+      console.error('[Puppeteer] Chromium launch failed:', err);
+      this.engineMode = 'cef-native';
+      this.lastError = err instanceof Error ? err.message : String(err);
     } finally {
       this.launching = false;
       this.emit('state', this.getState());
@@ -885,7 +884,8 @@ export class CefBrowserController extends EventEmitter {
     mode: CefEngineMode,
   ): Promise<{ ok: boolean; error?: string; state: BrowserStateSnapshot }> {
     if (mode === this.engineMode) {
-      return { ok: true, state: this.getState() };
+      await this.ensureStarted();
+      return { ok: Boolean(this.browser && this.page && !this.page.isClosed()), state: this.getState() };
     }
     if (mode === 'cef-native') {
       const exe = this.detectChromiumExecutable();
@@ -1375,8 +1375,6 @@ export class CefBrowserController extends EventEmitter {
     this.page = null;
   }
 }
-
-
 
 export const ChromiumPuppeteerController = CefBrowserController;
 export type ChromiumPuppeteerController = CefBrowserController;
