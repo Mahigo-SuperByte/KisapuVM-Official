@@ -1376,8 +1376,7 @@ export class CefBrowserController extends EventEmitter {
   }
 }
 
-export const ChromiumPuppeteerController = CefBrowserController;
-export type ChromiumPuppeteerController = CefBrowserController;
+
 
 export const ChromiumPuppeteerController = CefBrowserController;
 export type ChromiumPuppeteerController = CefBrowserController;
