@@ -3,23 +3,27 @@ FROM node:22-bookworm
 
 WORKDIR /app
 
-# Store Playwright browser binaries in a known location
 ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+ENV NODE_ENV=production
 
-# Install Node dependencies
+# Install dependencies
 COPY package*.json ./
 RUN npm ci
 
-# Install Chromium and its Linux dependencies
+# Install Playwright Chromium and system dependencies
 RUN npx playwright install --with-deps chromium
 
-# Copy application source
+# Verify Chromium installation
+RUN npx playwright install --list
+
+# Ensure runtime access
+RUN chmod -R a+rX /ms-playwright
+
+# Copy application
 COPY . .
 
-# Build application
+# Build frontend and backend
 RUN npm run build
-
-ENV NODE_ENV=production
 
 EXPOSE 3000
 
