@@ -144,23 +144,29 @@ export class PlaywrightBrowserController extends EventEmitter {
     this.portalOrigin = `http://127.0.0.1:${port}`;
   }
 
-  public static detectChromiumExecutable(): string | null {
-    const customPath =
-      process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
-      process.env.CHROME_PATH ||
-      process.env.CHROMIUM_PATH;
+  
+public static detectChromiumExecutable(): string | null {
+  const customPath =
+    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ||
+    process.env.CHROME_PATH ||
+    process.env.CHROMIUM_PATH;
 
-    if (customPath && fs.existsSync(customPath)) {
-      return customPath;
-    }
-
-    try {
-      const bundledPath = chromium.executablePath();
-      return fs.existsSync(bundledPath) ? bundledPath : null;
-    } catch {
-      return null;
-    }
+  if (customPath && fs.existsSync(customPath)) {
+    return customPath;
   }
+
+  try {
+    const bundledPath = chromium.executablePath();
+
+    console.log('[Playwright] Expected Chromium path:', bundledPath);
+    console.log('[Playwright] Chromium exists:', fs.existsSync(bundledPath));
+
+    return fs.existsSync(bundledPath) ? bundledPath : null;
+  } catch (error) {
+    console.error('[Playwright] Chromium detection failed:', error);
+    return null;
+  }
+}
 
   public detectChromiumExecutable(): string | null {
     return PlaywrightBrowserController.detectChromiumExecutable();
@@ -409,25 +415,33 @@ export class PlaywrightBrowserController extends EventEmitter {
   }
 
   private async captureFrame(): Promise<void> {
-    if (!this.page || this.page.isClosed()) return;
+  if (!this.page || this.page.isClosed()) return;
 
-    try {
-      const image = await this.page.screenshot({
-        type: 'jpeg',
-        quality: 65,
-        fullPage: false,
-        animations: 'disabled',
-      });
+  try {
+    const image = await this.page.screenshot({
+      type: 'jpeg',
+      quality: 65,
+      fullPage: false,
+      animations: 'disabled',
+    });
 
-      this.latestFrame = `data:image/jpeg;base64,${image.toString('base64')}`;
-      this.emit('frame', this.latestFrame);
+    // Convert screenshot bytes into a JPEG Data URI.
+    const base64 = Buffer.from(image).toString('base64');
+    const dataUri = `data:image/jpeg;base64,${base64}`;
 
-      await this.refreshState();
-    } catch {
-      // Ignore screenshots during navigation or page teardown.
+    // Validate the generated frame before emitting it.
+    if (!base64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(base64)) {
+      throw new Error('Invalid JPEG Base64 screenshot data');
     }
-  }
 
+    this.latestFrame = dataUri;
+    this.emit('frame', dataUri);
+
+    await this.refreshState();
+  } catch (error) {
+    console.error('[Playwright] JPEG frame capture failed:', error);
+  }
+}
   private async applyPermissions(): Promise<void> {
     if (!this.context) return;
 
