@@ -531,7 +531,7 @@ export class PlaywrightBrowserController extends EventEmitter {
     ];
 
     for (const dir of searchDirs) {
-      if (!fs.existsSync(dir)) continue;
+      if (!dir || !fs.existsSync(dir)) continue;
       const found = PlaywrightBrowserController.findExecutableInDir(dir, [
         'chrome-headless-shell',
         'chrome-headless-shell-linux64/chrome-headless-shell',
@@ -541,6 +541,15 @@ export class PlaywrightBrowserController extends EventEmitter {
         'chrome',
       ]);
       if (found) return found;
+    }
+
+    // Playwright knows the exact executable path for the installed package
+    // and browser revision. Use it when an explicit system path is absent.
+    try {
+      const bundledPath = chromium.executablePath();
+      if (bundledPath && fs.existsSync(bundledPath)) return bundledPath;
+    } catch {
+      // Browser binaries may not have been installed yet; report a clear error.
     }
 
     return null;

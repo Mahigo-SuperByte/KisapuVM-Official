@@ -26,3 +26,8 @@ docker run --rm -p 10000:10000 -e PORT=10000 -v "$PWD/data:/var/data" kisapu-vm
 ```
 
 Open `http://localhost:10000` and check `http://localhost:10000/api/health`.
+
+
+### Playwright Chromium
+
+The Docker image installs the Chromium revision matched to the project's Playwright package with `npx playwright install --with-deps chromium`. Browser binaries are stored in `/ms-playwright` and shared with the unprivileged `node` runtime user. The server also checks `chromium.executablePath()` as a fallback when no explicit executable path is configured.
